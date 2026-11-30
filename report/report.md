@@ -6,7 +6,7 @@
 |------|------|
 | **实验名称** | Lab5：用户程序 |
 | **小组成员** | 2411822-刘国全、2411350-刘爽、2413423-王乐妍 |
-| **完成日期** | 2026-11-17 |
+| **完成日期** | 2026-11-30 |
 
 ### 小组分工
 
@@ -16,13 +16,20 @@
 | 刘爽 | `alloc_proc`、`kernel_thread`、`init_main`/`user_main`、`kernel_execve`、`do_execve`、`load_icode`、`do_wait`、`do_exit`、`do_yield`、`do_kill` |
 | 王乐妍 | 系统调用分发与 `sys_*`、U/S 双向 Trap 返回、Lab3/Lab4 Trap 与调度迁移、GDB 调试 |
 
-> 本文件为 Lab5 初始报告模板，代码和测试完成后请补充分工、实现过程、Prompt、Bug 记录和测试截图。
+> 本报告记录 Lab5 用户程序、系统调用、首次进入用户态、进程复制和进程退出链路的实现与验证。
 
 ---
 
 ## 一、实验目的
 
-结合 Lab5 指导书填写本实验的目标、涉及的核心机制和需要验证的行为。
+本实验的目标是：
+
+1. 理解用户态程序如何通过 `ecall` 进入内核并获得系统调用服务。
+2. 理解 `exception_handler`、`syscall` 和 `sys_*` 的分层关系。
+3. 掌握第一个用户进程的 ELF 装载、用户栈建立和首次 `sret` 进入 U 态。
+4. 掌握普通 `fork` 对用户地址空间的页级复制。
+5. 理解进程退出、等待、僵尸回收和孤儿进程过继。
+6. 使用 GDB 观察 `ecall`、异常入口、系统调用处理和 `sret` 返回。
 
 ---
 
@@ -42,9 +49,9 @@
 
 | 成员 | AI 编程工具 | 底层模型 | 配置 |
 |------|------------|---------|------|
-| 刘国全 | 待填写 | 待填写 | 待填写 |
-| 刘爽 | 待填写 | 待填写 | 待填写 |
-| 王乐妍 | 待填写 | 待填写 | 待填写 |
+| 刘国全 | Codex（VS Code/终端 Agent） | DeepSeek Flash | 推理强度 high |
+| 刘爽 | 豆包（桌面端） | 具体模型版本未记录 | 独立 WSL 环境验证 |
+| 王乐妍 | Claude Code | DeepSeek Flash | 推理强度 high |
 
 ---
 
@@ -52,11 +59,45 @@
 
 ### 3.1 本章逻辑主线
 
-待填写。需要说明 Lab5 的功能是如何按顺序实现的，以及各模块之间的调用关系。
+Lab5 把 Lab4 的“内核线程调度”继续推进到“用户态程序运行”。本章的逻辑主线是：
+
+```text
+内核线程 init_main
+  -> user_main
+  -> kernel_execve
+  -> do_execve
+  -> load_icode
+  -> 构造用户 Trap frame
+  -> sret 进入 U 态
+  -> 用户程序执行
+  -> ecall 系统调用
+  -> exception_handler
+  -> syscall
+  -> sys_*
+  -> do_*
+  -> sret 返回用户态
+```
+
+系统调用是用户态和内核态之间的唯一安全桥梁。用户库只负责把系统调用号和参数放入约定寄存器，内核负责参数检查、进程管理、地址空间操作和异常返回。
 
 ### 3.2 功能的逐步实现
 
-待填写。
+1. **恢复 Lab2/Lab3/Lab4 依赖。**
+   - PMM、页表操作、Trap 入口、调度和上下文切换必须先可用。
+2. **建立首次进入用户态的启动链。**
+   - `init_main` 创建 `user_main`。
+   - `user_main` 选择嵌入内核镜像的用户程序。
+   - `kernel_execve` 调用 `do_execve`，并构造用户 Trap frame。
+   - `load_icode` 解析 ELF、建立用户 VMA、用户栈和用户入口。
+3. **实现系统调用入口。**
+   - `ecall` 触发 U 态异常。
+   - `exception_handler` 识别 `CAUSE_USER_ECALL` 并推进 `epc`。
+   - `syscall` 读取 `a0~a5` 并分发到 `sys_*`。
+4. **实现进程生命周期。**
+   - 普通 `fork` 通过 `copy_mm/dup_mmap/copy_range` 复制用户地址空间。
+   - `exit/wait/yield/kill` 完成退出、回收、让出和终止。
+5. **验证用户程序。**
+   - 使用 `hello`、`yield`、`exit`、`spin`、`forktest` 等程序验证。
 
 ---
 
@@ -136,36 +177,77 @@ P03（见 `report/prompt.md`），覆盖 `alloc_proc` / `kernel_thread` / `copy_
 
 ### 4.2 功能模块：系统调用实现
 
-**负责人：**待填写
+**负责人：**2413423-王乐妍
 
 #### 功能说明
 
-待填写。
+系统调用是用户态进入内核的受控入口。用户库将系统调用号和参数放入 `a0~a5`，执行 `ecall`；内核在 `exception_handler` 中识别 `CAUSE_USER_ECALL`，把请求交给 `syscall()`，再把返回值写回用户可见的 `a0`。
 
 #### 核心实现
 
-待填写。
+`exception_handler` 中系统调用分支：
+
+```c
+case CAUSE_USER_ECALL:
+    tf->epc += 4;
+    syscall();
+    break;
+```
+
+`epc += 4` 用于跳过当前 `ecall` 指令，避免返回用户态后重复执行同一条系统调用。
+
+`syscall()` 的核心步骤：
+
+1. 从 `current->tf->gpr.a0` 读取系统调用号。
+2. 从 `a1~a5` 收集参数。
+3. 检查系统调用号是否越界。
+4. 调用 `syscalls[num](args)`。
+5. 将返回值写回 `current->tf->gpr.a0`。
+6. 非法编号返回 `-E_INVAL`。
+
+系统调用分发表覆盖：
+
+```text
+exit / fork / wait / exec / yield / kill
+getpid / putc / pgdir
+```
+
+`sys_wait`、`sys_exec` 等涉及用户指针的接口必须先检查用户地址；`sys_putc` 通过内核控制台输出字符；`sys_pgdir` 用于打印当前页表。
 
 #### Spec
 
 ```text
 Pre-Condition:
-待填写
+  current 指向有效进程；current->tf 保存用户态 Trap frame；
+  系统调用号和参数位于 a0~a5。
 
 Post-Condition:
-待填写
+  合法系统调用执行对应内核语义；
+  返回值写入 current->tf->gpr.a0；
+  用户态 ecall 的 epc 前进 4 字节；
+  非法系统调用号返回 -E_INVAL；
+  用户指针经过地址合法性检查。
 
 Failure:
-待填写
+  current 或 trapframe 无效时不能直接解引用；
+  系统调用号越界不能调用函数指针；
+  用户地址非法时返回错误，不能直接 memcpy；
+  sys_exit 成功后不返回用户态。
 ```
 
 #### 使用的 Prompt
 
-待填写，最终内容同步到 `report/prompt.md`。
+P02（见 `report/prompt.md`），覆盖 `exception_handler`、`syscall` 和 `sys_*`。
 
 #### 验证状态
 
-待测试。
+代码结构已确定，待系统调用模块合并后验证：
+
+```text
+[Test Syscall] PASS
+pgdir pass.
+```
+
 ### 4.3 功能模块：第一次进入用户态
 
 **负责人：**2411350-刘爽
@@ -332,36 +414,175 @@ forktest pass.
 
 ### 4.5 功能模块：GDB 调试系统调用与返回
 
-**负责人：**待填写
+**负责人：**2413423-王乐妍
 
 #### 功能说明
 
-待填写。
+本模块使用双重 GDB 观察系统调用：
+
+- guest GDB 调试 uCore 内核；
+- host GDB 调试 QEMU/TCG；
+- 在用户 `syscall()` 的 `ecall` 指令处下断点；
+- 观察 U 态进入 S 态；
+- 观察 `exception_handler` 到 `sys_*` 的调用；
+- 再观察 `sret` 返回 U 态；
+- 结合 QEMU 源码理解指令翻译和特权级切换。
 
 #### 核心实现
 
-待填写。
+演示流程：
+
+```text
+1. make debug
+2. guest GDB 连接 ucore
+3. 加载 user 程序符号
+4. 在用户态 syscall() 的 ecall 前打断点
+5. 单步执行 ecall
+6. host GDB attach QEMU
+7. 跟踪异常处理和 sret
+8. 记录调用路径、寄存器和 QEMU 翻译流程
+```
+
+重点观察：
+
+```text
+ecall -> __alltraps -> exception_handler
+      -> syscall -> sys_*
+      -> __trapret -> sret
+```
 
 #### Spec
 
 ```text
 Pre-Condition:
-待填写
+  QEMU 以 -s -S 启动；
+  guest 和 host GDB 均可连接；
+  用户程序已带有调试符号。
 
 Post-Condition:
-待填写
+  能观察到 ecall 的 U->S 切换；
+  能观察到 sys_* 的实际调用；
+  能观察到 sret 的 S->U 返回；
+  形成调试截图和 QEMU 关键路径记录。
 
 Failure:
-待填写
+  断点地址必须对应正确程序和虚拟地址；
+  不能把 QEMU 指令翻译断点与 guest 断点混淆；
+  必须区分 guest 寄存器状态和 QEMU 模拟器状态。
 ```
 
 #### 使用的 Prompt
 
-待填写，最终内容同步到 `report/prompt.md`。
+P06（见 `report/prompt.md`），覆盖 U/S Trap 返回和 GDB 调试。
 
 #### 验证状态
 
-待测试。
+待系统调用模块完成后执行双重 GDB 调试并补充截图。
+
+### 4.6 功能模块：用户进程复制与地址空间复制
+
+**负责人：**2411822-刘国全
+
+#### 功能说明
+
+本模块负责把父进程的用户地址空间复制成子进程的地址空间。普通 `fork` 不能只复制 PCB，还必须让子进程拥有独立的用户 VMA、页表和物理页副本；内核线程路径则继续共享内核页表。
+
+核心链路：
+
+```text
+do_fork
+  -> copy_mm
+  -> mm_create
+  -> setup_pgdir
+  -> dup_mmap
+  -> copy_range
+  -> page_insert
+```
+
+#### 核心实现
+
+`copy_range()` 位于 `kern/mm/pmm.c`，按页遍历源进程的地址范围：
+
+1. 使用 `get_pte(from, start, 0)` 找到源页表项；
+2. 如果源页有效，则取 `pte2page(*ptep)`；
+3. 普通 fork 时分配新物理页并复制页内容；
+4. 保持源 PTE 的 `PTE_U/PTE_R/PTE_W/PTE_X` 权限；
+5. 通过 `page_insert(to, new_page, start, perm)` 建立子进程映射；
+6. 失败时用 `unmap_range(to, begin, start)` 回收已建立的映射。
+
+`dup_mmap()` 位于 `kern/mm/vmm.c`，遍历父进程的 VMA：
+
+```text
+for each vma in from->mmap_list
+  -> vma_create(相同起止地址和权限)
+  -> insert_vma_struct(to, new_vma)
+  -> copy_range(to->pgdir, from->pgdir,
+                vma->vm_start, vma->vm_end, false)
+```
+
+`copy_mm()` 位于 `kern/process/proc.c`：
+
+- `current->mm == NULL`：内核线程路径，保持 `proc->mm = NULL`；
+- `clone_flags & CLONE_VM`：共享父进程 `mm`，增加 `mm_count`；
+- 普通用户 fork：
+  - `mm_create()`
+  - `setup_pgdir()`
+  - `dup_mmap()`
+  - `mm_count_inc()`
+  - 设置 `proc->mm` 和 `proc->pgdir = PADDR(mm->pgdir)`。
+
+`do_fork()` 负责整体资源组织的顺序：
+
+```text
+alloc_proc
+  -> setup_kstack
+  -> copy_mm
+  -> copy_thread
+  -> get_pid
+  -> hash_proc
+  -> set_links
+  -> wakeup_proc
+```
+
+失败时按资源获得顺序逆序清理：内核栈失败释放 PCB，`copy_mm` 失败释放内核栈和 PCB。
+
+#### Spec
+
+```text
+Pre-Condition:
+  current->mm 为父进程地址空间；mm_create、setup_pgdir、page_insert 可用；
+  start/end 按页对齐且属于用户虚拟地址范围。
+
+Post-Condition:
+  copy_range 在 to 页表中建立与 from 对应的页映射；
+  普通 fork 时父子进程页内容独立；
+  dup_mmap 复制父进程全部 VMA，保持地址范围和权限；
+  copy_mm 正确选择共享 mm 或新建 mm；
+  do_fork 成功返回子进程 pid，子进程首次返回到 forkret 链。
+
+Failure:
+  mm_create/setup_pgdir/alloc_page/page_insert 失败返回 -E_NO_MEM；
+  copy_range 失败必须清理已建立的子进程映射；
+  do_fork 失败必须按逆序释放内核栈和 PCB，不能留下半挂接进程。
+```
+
+#### 使用的 Prompt
+
+对应 `report/prompt.md` 中的 **P04：用户进程复制与地址空间复制**。
+
+#### 验证状态
+
+代码已完成，`copy_range` / `dup_mmap` / `copy_mm` / `do_fork` 已通过编译；完整运行验证需要等待系统调用和 Trap 返回部分合并后执行 fork 相关测试：
+
+```text
+badarg
+badsegment
+faultread
+testbss
+forktest
+all user-mode processes have quit.
+init check memory pass.
+```
 
 ---
 
@@ -369,17 +590,22 @@ Failure:
 
 ### 5.1 测试环境说明
 
-待填写。
+测试在 WSL2 中执行，先运行 `make clean && make && make grade`。当前系统调用和 Trap 模块仍在集成中，完整评分结果待合并后生成。
 
 ### 5.2 测试矩阵
 
 | 测试 | 验证内容 | 结果 |
 |------|----------|------|
-| 待填写 | 待填写 | 待测试 |
+| 用户进程复制 | `copy_range`、`dup_mmap`、`copy_mm`、`do_fork`、fork 页表隔离 | 编译通过，待集成测试 |
+| 系统调用 | `exception_handler`、`syscall`、`sys_*` 参数检查 | 待集成测试 |
+| 用户程序 | `hello`、`yield`、`exit`、`spin`、`forktest` | 待集成测试 |
+| GDB | `ecall`、`sret` 和 QEMU TCG 路径 | 待调试 |
 
 ### 5.3 测试截图
 
-待补充截图到 `report/images/`。
+待所有模块合并并完成 `make grade` 后补充真实终端截图。
+
+当前报告已包含用户进程创建、系统调用、首次进入用户态、进程退出和用户进程复制章节；测试截图与最终 100/100 结果待整体集成后补齐。
 
 ---
 
@@ -387,19 +613,19 @@ Failure:
 
 ### 6.1 对操作系统的理解
 
-待填写。
+Lab5 的关键是“用户态入口、系统调用入口、地址空间复制和进程生命周期”四层协作。用户程序通过 `ecall` 请求内核服务，内核通过 `sys_*` 转换为 `do_*`，再由进程管理和内存管理完成实际操作。
 
 ### 6.2 AI 协作开发经验
 
-待填写。
+Prompt 应明确数据结构和失败路径。例如 `copy_range` 必须说明页权限、引用计数和候选页复制；`load_icode` 必须说明 ELF 入口、用户栈和 `sstatus` 的配置。
 
 ### 6.3 本实验涉及的重要知识点
 
-待填写。
+用户态/内核态切换、系统调用分发、ELF 装载、用户地址空间复制、进程退出与僵尸回收、`ecall`/`sret` 和 TLB 一致性。
 
 ### 6.4 本实验未覆盖的重要 OS 知识点
 
-待填写。
+COW 的完整写时复制状态机、真实多核调度、文件系统、设备驱动、完整信号处理、缺页性能优化和用户态调试器支持。
 
 ---
 

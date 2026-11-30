@@ -6,13 +6,138 @@
 
 | 编号 | 负责人 | 功能模块 | 结果 |
 |------|--------|----------|------|
-| P01 | 刘国全 | Lab2/Lab3/Lab4 依赖迁移 | 待验证 |
+| P01 | 刘国全 | Lab2 PMM / Lab4 页表依赖迁移 | 编译通过，PMM 专用验证通过 |
 | P02 | 王乐妍 | 系统调用入口与 `sys_*` 分发 | 待验证 |
 | P03 | **刘爽** | 第一个用户进程与 ELF 装载 | 代码完成，语法检查通过，待合并运行 |
-| P04 | 刘国全 | 用户进程复制与地址空间复制 | 待验证 |
+| P04 | 刘国全 | 用户进程复制与地址空间复制 | 代码完成，待集成测试 |
 | P05 | **刘爽** | 进程退出 / 等待 / 让出 / 终止 | 代码完成，语法检查通过，待合并运行 |
 | P06 | 王乐妍 | U/S Trap 返回与 GDB 调试 | 待验证 |
-| P07 | 全员 | 报告、截图与最终验证 | 待统稿 |
+| P07 | 刘国全 | COW Challenge（选做） | 待实现 |
+| P08 | 全员 | 报告、截图与最终验证 | 待统稿 |
+
+---
+
+## P01：Lab2 PMM / Lab4 页表依赖迁移
+
+**负责人：**2411822-刘国全
+
+**使用目的：**恢复 Lab5 所需的 PMM、`page_init()`、`page_insert()` 和 `page_remove()`，为后续 ELF 装载和用户进程 fork 提供物理页和页表基础。
+
+### Prompt
+
+```text
+[PROMPT]
+请在 Lab5 的 kern/mm/default_pmm.c 和 kern/mm/pmm.c 中恢复 Lab2/Lab4
+依赖代码：实现 First-Fit 物理页管理器、page_init()、page_insert() 和
+page_remove()。必须保留 Lab5 的中断保护和现有测试函数，不修改
+basic_check()/default_check()。page_init 要根据 DTB 内存范围建立 Page
+描述符数组，保留内核、页表和描述符区域，再把剩余完整页交给 PMM。
+
+[RELY]
+- kern/mm/default_pmm.c、default_pmm.h、pmm.c、pmm.h
+- get_memory_base()、get_memory_size()
+- struct Page、free_area_t、list_*、PageReserved、PageProperty
+- DRAM_BASE、PGSIZE、PPN、PADDR、ROUNDUP、ROUNDDOWN
+- init_memmap()、pa2page()、alloc_page()、free_page()
+- get_pte()、pte_create()、pte2page()、page_ref_inc/dec
+- tlb_invalidate()、flush_tlb()
+- 已有 basic_check()/default_check() 不得修改
+
+[GUARANTEE]
+派生：
+- default_init()
+- default_init_memmap()
+- default_alloc_pages()
+- default_free_pages()
+- default_nr_free_pages()
+- default_pmm_manager
+- page_init()
+- page_insert()
+- page_remove()
+
+[SPECIFICATION]
+Pre-Condition：
+  DTB 已初始化，kernel end 和 boot_page_table_sv39 可用；
+  PMM 的空闲链表尚未建立。
+
+Post-Condition：
+  Page 描述符覆盖 [DRAM_BASE, mem_end)；
+  kernel、页表和描述符数组以上述区域为 reserved；
+  空闲链表只包含完整可用物理页；
+  page_insert 成功建立映射并维护引用计数；
+  page_remove 对已有映射减少引用计数，对未映射地址安全返回；
+  页表修改后刷新 TLB。
+
+Failure：
+  DTB 范围非法、描述符数组越界或没有可用内存时 panic；
+  page_insert 的 get_pte 失败返回 -E_NO_MEM；
+  page_remove 不能因未映射地址崩溃。
+```
+
+### 结果
+
+- `default_pmm.c` 恢复 First-Fit PMM；
+- `pmm.c` 恢复 `page_init()`、`page_insert()`、`page_remove()`；
+- PMM 专用临时构建通过 `check_alloc_page()`、`check_pgdir()`、`check_boot_pgdir()`。
+
+---
+
+## P02：系统调用入口与 `sys_*` 分发
+
+**负责人：**2413423-王乐妍
+
+**使用目的：**实现 Lab5 的 U 态 `ecall` 入口、系统调用分发和用户态返回值回写。
+
+### Prompt
+
+```text
+[PROMPT]
+在 Lab5 中实现用户态系统调用链路：
+1. 在 kern/trap/trap.c 的 exception_handler 中识别 CAUSE_USER_ECALL，
+   将 epc 前进 4 字节并调用 syscall()；
+2. 在 kern/syscall/syscall.c 中从 current->tf->gpr.a0 读取系统调用号，
+   从 a1~a5 读取参数，检查编号边界后分发；
+3. 实现 sys_exit、sys_fork、sys_wait、sys_exec、sys_yield、sys_kill、
+   sys_getpid、sys_putc、sys_pgdir；
+4. 返回值写回 current->tf->gpr.a0；
+5. 所有用户指针都必须经过 user_mem_check 或 copy_from_user/copy_to_user。
+
+[RELY]
+- current、current->tf、struct trapframe、CAUSE_USER_ECALL
+- syscalls[]、NUM_SYSCALLS、SYS_* 编号
+- do_exit/do_fork/do_wait/do_execve/do_yield/do_kill
+- cputchar、print_pgdir
+- user_mem_check、copy_from_user、copy_to_user
+- error.h 的 E_INVAL、E_NO_MEM、E_BAD_PROC
+
+[GUARANTEE]
+派生：
+- exception_handler 的 USER_ECALL 分支
+- syscall()
+- 所有 sys_* 包装函数
+
+[SPECIFICATION]
+Pre-Condition：
+  current 和 current->tf 有效；
+  a0 为系统调用号，a1~a5 为参数。
+
+Post-Condition：
+  合法系统调用执行对应 do_* 语义；
+  结果写回 tf->gpr.a0；
+  epc 前进 4 字节；
+  非法编号返回 -E_INVAL；
+  用户指针非法时返回错误。
+
+Failure：
+  不能越界访问 syscalls[]；
+  不能直接信任用户指针；
+  sys_exit 成功后不能返回用户态；
+  不得修改测试代码或评分脚本。
+```
+
+### 结果
+
+代码结构已准备，待与 Trap 和进程模块合并后运行 `[Test Syscall] PASS`。
 
 ---
 
@@ -113,6 +238,77 @@ user_main 中 execve 失败 -> panic("user_main execve failed")。
 
 ---
 
+## P04：用户进程复制与地址空间复制
+
+**负责人：**2411822-刘国全
+
+**使用目的：**实现普通用户 `fork` 所需的地址空间复制，包括页内容复制、VMA 复制、mm 管理和 `do_fork()`。
+
+### Prompt
+
+```text
+[PROMPT]
+在 Lab5 中实现用户进程复制：
+1. 在 kern/mm/pmm.c 实现 copy_range(to, from, start, end, share)；
+2. 在 kern/mm/vmm.c 实现 dup_mmap(to, from)；
+3. 在 kern/process/proc.c 实现 copy_mm()，并补全 do_fork()。
+
+要求：
+- 普通 fork 时复制 VMA 和用户页内容，父子进程不共享可写物理页；
+- CLONE_VM 时共享 mm 并增加 mm_count；
+- 内核线程 current->mm == NULL 时保持 proc->mm = NULL；
+- copy_range 要保留 PTE 的 U/R/W/X 权限；
+- copy_range 失败时清理已建立的子页映射；
+- do_fork 负责 PCB、内核栈、copy_mm、copy_thread、PID、hash、set_links 和
+  wakeup_proc，失败时按资源逆序释放；
+- 不修改 proc.h 的函数签名和已有测试代码。
+
+[RELY]
+- struct mm_struct、vma_struct、proc_struct、Page、pte_t
+- mm_create()、setup_pgdir()、put_pgdir()、mm_destroy()
+- mm_map()、insert_vma_struct()、find_vma()
+- copy_range()、page_insert()、tlb_invalidate()
+- alloc_proc()、setup_kstack()、put_kstack()、copy_thread()
+- get_pid()、hash_proc()、set_links()、wakeup_proc()
+- PADDR()、page2kva()、alloc_page()、free_page()
+- CLONE_VM、PGSIZE、PTE_U/PTE_R/PTE_W/PTE_X
+
+[GUARANTEE]
+派生：
+- int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+- int dup_mmap(struct mm_struct *to, struct mm_struct *from)
+- static int copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+- int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
+
+[SPECIFICATION]
+Pre-Condition：
+  current 为用户父进程或内核线程；
+  from 进程的 VMA 和页表已经建立；
+  do_fork 的 tf 是父进程或模板的 Trap frame。
+
+Post-Condition：
+  普通 fork 的子进程拥有独立 VMA 和页表；
+  每个用户页内容在子进程中可独立修改；
+  子进程 mm->mm_count 为 1；
+  do_fork 成功返回子进程 PID；
+  子进程首次执行路径为 copy_thread -> forkret -> forkrets -> __trapret。
+
+Failure：
+  mm_create/setup_pgdir/alloc_page/page_insert 失败返回 -E_NO_MEM；
+  copy_range 失败清理已复制映射；
+  copy_mm 失败清理新 mm、页目录和 VMA；
+  do_fork 失败按逆序释放内核栈和 PCB；
+  不修改测试代码来规避错误。
+```
+
+### 结果
+
+- `copy_range()`、`dup_mmap()`、`copy_mm()`、`do_fork()` 已实现并编译通过；
+- 完整 fork 测试需要系统调用和 Trap 部分合并后执行；
+- 计划验证 `badarg`、`badsegment`、`faultread`、`testbss`、`forktest`。
+
+---
+
 ## P05：进程退出、等待、让出与终止
 
 **负责人：**2411350-刘爽
@@ -181,3 +377,102 @@ do_kill pid 非法或目标已在退出 -> -E_INVAL；
 - 四个函数实现完毕，`do_wait` 采用“在 `proc_list` 中按 `parent` 筛选”而非手工遍历 `cptr` 兄弟链，降低链表维护出错风险。
 - `gcc -fsyntax-only` 零 error 零 warning。
 - 预期测试：`[Test Process Control] PASS`、`exit pass.`、`spin may pass.`、`forktest pass.`（需合并后运行）。
+
+## P06：U/S Trap 返回与 GDB 调试
+
+**负责人：**2413423-王乐妍
+
+**使用目的：**让 Trap 能从 U 态进入 S 态，并在处理完成后返回 U 态；使用双重 GDB 观察 `ecall` 和 `sret`。
+
+### Prompt
+
+```text
+[PROMPT]
+修改 Lab5 的 trapentry.S，使 SAVE_ALL/RESTORE_ALL 同时支持从 U 态和 S 态进入
+Trap：U 态进入时 sscratch 保存内核栈，RESTORE_ALL 根据 sstatus.SPP 恢复正确
+的栈；同时使用 guest GDB 和 host GDB 观察用户程序 syscall() 中 ecall 到
+sret 的完整路径，并记录 QEMU 的 TCG 指令翻译过程。
+
+[RELY]
+- trapentry.S 的 SAVE_ALL/RESTORE_ALL/__alltraps/__trapret
+- sscratch、sstatus、sepc、scause、sret
+- user/libs/syscall.c、user 程序的符号表
+- QEMU -s -S、host GDB、guest GDB
+- QEMU target/riscv 的异常和 TCG 相关源码
+
+[GUARANTEE]
+- U/S 双向 Trap 返回实现
+- GDB 调试记录、截图和关键路径说明
+
+[SPECIFICATION]
+Pre-Condition：
+  用户进程已经能够通过 kernel_execve 进入 U 态；
+  sscratch 的 U/S 约定正确；
+  QEMU 以调试模式启动。
+
+Post-Condition：
+  U 态 ecall 进入 S 态并保存用户现场；
+  内核处理期间使用内核栈；
+  sret 返回 U 态并恢复用户栈和寄存器；
+  GDB 记录能看到 ecall、异常处理、sret。
+
+Failure：
+  返回 U 态时不能错误恢复内核栈；
+  返回 S 态时不能破坏内核现场；
+  sscratch 的交换顺序不能颠倒。
+```
+
+### 结果
+
+待与王乐妍的系统调用代码合并后完成 GDB 截图和 QEMU 路径记录。
+
+---
+
+## P07：COW Challenge
+
+**负责人：**2411822-刘国全
+
+**使用目的：**选做 Copy-on-Write，在普通 fork 的独立页复制基础上优化为共享只读页，并在写时复制。
+
+### Prompt
+
+```text
+[PROMPT]
+在 Lab5 的普通 fork 路径上实现 Copy-on-Write：
+父进程和子进程 fork 后共享用户物理页，页表权限设为只读；
+任一进程写这些页时触发 page fault，在处理函数中为当前进程分配新页、
+复制原页内容、改为可写并更新页表；
+引用计数、mm_count、VMA 权限和失败清理必须保持一致。
+
+[RELY]
+- copy_range()、dup_mmap()、copy_mm()
+- do_pgfault()、vma_struct、mm_struct
+- page_insert()、page_remove_pte()、page_ref_inc/dec
+- PTE_W、PTE_R、PTE_U、PTE_V
+- current->mm、current->tf
+
+[GUARANTEE]
+- COW 版本的 copy_range / dup_mmap / 页错误处理路径
+- 测试用例和状态转换说明
+
+[SPECIFICATION]
+Pre-Condition：
+  父进程已有可写用户页；fork 进入 COW 路径。
+
+Post-Condition：
+  fork 后父子进程共享只读物理页；
+  写入时仅出错进程获得私有副本；
+  写入完成后父进程数据不被修改；
+  引用计数和页表映射正确。
+
+Failure：
+  分配新页失败时保留原只读映射并返回错误；
+  已复制的临时映射必须回滚；
+  不能破坏非 COW 的内核线程和普通只读页。
+```
+
+### 结果
+
+待刘国全实现 COW 后补充代码、测试用例和状态转换说明。
+
+---
