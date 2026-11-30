@@ -323,18 +323,111 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3 YOUR CODE update copy_mm
+//lab5 function3 2411822 update copy_mm
+static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf);
 
-// =====================================================================
-// 以下两个函数按小组分工由刘国全（2411822）主责：copy_mm / do_fork。
-// 本文件此处保留原始标记，等待 lab5-memory 分支合并，刘爽不修改该区域。
-// =====================================================================
+static int
+copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+{
+    struct mm_struct *mm, *oldmm = current->mm;
+    if (oldmm == NULL)
+    {
+        proc->mm = NULL;
+        return 0;
+    }
 
-//lab5 function2 YOUR CODE（刘国全：copy_mm 的辅助/合并占位，勿动）
+    if (clone_flags & CLONE_VM)
+    {
+        mm = oldmm;
+        goto good_mm;
+    }
 
+    int ret = -E_NO_MEM;
+    if ((mm = mm_create()) == NULL)
+    {
+        goto bad_mm;
+    }
 
-//lab5 function3 YOUR CODE（刘国全：do_fork 的合并占位，勿动）
+    if (setup_pgdir(mm) != 0)
+    {
+        goto bad_pgdir_cleanup_mm;
+    }
 
+    lock_mm(oldmm);
+    if (dup_mmap(mm, oldmm) != 0)
+    {
+        unlock_mm(oldmm);
+        goto bad_dup_cleanup_mmap;
+    }
+    unlock_mm(oldmm);
+
+good_mm:
+    mm_count_inc(mm);
+    proc->mm = mm;
+    proc->pgdir = PADDR(mm->pgdir);
+    return 0;
+
+bad_dup_cleanup_mmap:
+    exit_mmap(mm);
+    put_pgdir(mm);
+bad_pgdir_cleanup_mm:
+    mm_destroy(mm);
+bad_mm:
+    return ret;
+}
+
+//lab5 function3 2411822 do_fork
+int
+do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
+{
+    int ret = -E_NO_FREE_PROC;
+    struct proc_struct *proc;
+
+    if (nr_process >= MAX_PROCESS)
+    {
+        goto fork_out;
+    }
+
+    ret = -E_NO_MEM;
+    if ((proc = alloc_proc()) == NULL)
+    {
+        goto fork_out;
+    }
+    proc->parent = current;
+
+    if (setup_kstack(proc) != 0)
+    {
+        goto bad_fork_cleanup_proc;
+    }
+
+    if (copy_mm(clone_flags, proc) != 0)
+    {
+        goto bad_fork_cleanup_kstack;
+    }
+
+    copy_thread(proc, stack, tf);
+
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    {
+        proc->pid = get_pid();
+        hash_proc(proc);
+        set_links(proc);
+    }
+    local_intr_restore(intr_flag);
+
+    wakeup_proc(proc);
+    ret = proc->pid;
+
+fork_out:
+    return ret;
+
+bad_fork_cleanup_kstack:
+    put_kstack(proc);
+bad_fork_cleanup_proc:
+    kfree(proc);
+    goto fork_out;
+}
 
 //lab5 function4 2411350 copy_thread + proc_init
 

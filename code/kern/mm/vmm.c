@@ -202,9 +202,34 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 2411822
+int
+dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL);
 
+    list_entry_t *list = &(from->mmap_list);
+    list_entry_t *le = list;
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        struct vma_struct *new_vma = vma_create(vma->vm_start,
+                                                vma->vm_end,
+                                                vma->vm_flags);
+        if (new_vma == NULL)
+        {
+            return -E_NO_MEM;
+        }
+        insert_vma_struct(to, new_vma);
 
+        if (copy_range(to->pgdir, from->pgdir, vma->vm_start,
+                       vma->vm_end, 0) != 0)
+        {
+            return -E_NO_MEM;
+        }
+    }
+    return 0;
+}
 
 void exit_mmap(struct mm_struct *mm)
 {
