@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <console.h>
 #include <vmm.h>
+#include <proc.h>
 #include <kdebug.h>
 #include <unistd.h>
 #include <syscall.h>
@@ -97,8 +98,31 @@ extern struct mm_struct *check_mm_struct;
 
 //lab3 请补充你在lab3中的代码
 
-//lab5 function1 YOUR CODE update exception_handler
+//lab5 function1 2411822
+void
+exception_handler(struct trapframe *tf)
+{
+    switch (tf->cause)
+    {
+    case CAUSE_USER_ECALL:
+        tf->epc += 4;
+        syscall();
+        break;
 
+    case CAUSE_STORE_PAGE_FAULT:
+        if (current != NULL && current->mm != NULL &&
+            do_pgfault(current->mm, tf->cause, tf->tval) == 0)
+        {
+            break;
+        }
+        print_trapframe(tf);
+        break;
+
+    default:
+        print_trapframe(tf);
+        break;
+    }
+}
 
 static inline void trap_dispatch(struct trapframe *tf)
 {

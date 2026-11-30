@@ -12,7 +12,7 @@
 | P04 | 刘国全 | 用户进程复制与地址空间复制 | 代码完成，待集成测试 |
 | P05 | **刘爽** | 进程退出 / 等待 / 让出 / 终止 | 代码完成，语法检查通过，待合并运行 |
 | P06 | 王乐妍 | U/S Trap 返回与 GDB 调试 | 待验证 |
-| P07 | 刘国全 | COW Challenge（选做） | 待实现 |
+| P07 | 刘国全 | COW Challenge（选做） | 已实现，待集成测试 |
 | P08 | 全员 | 报告、截图与最终验证 | 待统稿 |
 
 ---
@@ -473,6 +473,13 @@ Failure：
 
 ### 结果
 
-待刘国全实现 COW 后补充代码、测试用例和状态转换说明。
+已实现 COW 标记、`copy_range(..., share=true)` 共享路径和 `do_pgfault()`；新增 `user/cowtest.c` 作为父子进程写时复制测试。完整运行需要系统调用和 Trap 模块合并后执行：
+
+```text
+cow parent initial value: 0x1234
+cow child value after write: 0x5678
+cow parent value after child write: 0x1234
+cow pass.
+```
 
 ---

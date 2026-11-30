@@ -223,10 +223,47 @@ dup_mmap(struct mm_struct *to, struct mm_struct *from)
         insert_vma_struct(to, new_vma);
 
         if (copy_range(to->pgdir, from->pgdir, vma->vm_start,
-                       vma->vm_end, 0) != 0)
+                       vma->vm_end, 1) != 0)
         {
             return -E_NO_MEM;
         }
+    }
+    return 0;
+}
+
+//lab5 function3 2411822 COW page fault
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
+{
+    if (mm == NULL || error_code != CAUSE_STORE_PAGE_FAULT)
+    {
+        return -E_INVAL;
+    }
+
+    struct vma_struct *vma = find_vma(mm, addr);
+    if (vma == NULL || !(vma->vm_flags & VM_WRITE))
+    {
+        return -E_INVAL;
+    }
+
+    pte_t *ptep = get_pte(mm->pgdir, addr, 0);
+    if (ptep == NULL || !(*ptep & PTE_V) || !(*ptep & PTE_COW))
+    {
+        return -E_INVAL;
+    }
+
+    struct Page *old_page = pte2page(*ptep);
+    struct Page *new_page = alloc_page();
+    if (new_page == NULL)
+    {
+        return -E_NO_MEM;
+    }
+
+    memcpy(page2kva(new_page), page2kva(old_page), PGSIZE);
+    uint32_t perm = (*ptep & (PTE_U | PTE_R | PTE_X)) | PTE_W;
+    if (page_insert(mm->pgdir, new_page, ROUNDDOWN(addr, PGSIZE), perm) != 0)
+    {
+        free_page(new_page);
+        return -E_NO_MEM;
     }
     return 0;
 }

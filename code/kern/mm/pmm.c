@@ -396,8 +396,18 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
 
             if (share)
             {
-                if (page_insert(to, page, start, perm) != 0)
+                pte_t old_pte = *ptep;
+                uint32_t cow_perm = (*ptep & (PTE_U | PTE_R | PTE_X)) | PTE_COW;
+
+                // Both parent and child see the page as read-only COW.
+                *ptep = pte_create(page2ppn(page), cow_perm);
+                tlb_invalidate(from, start);
+
+                if (page_insert(to, page, start, cow_perm) != 0)
                 {
+                    // Restore the parent mapping if the child mapping fails.
+                    *ptep = old_pte;
+                    tlb_invalidate(from, start);
                     goto failed;
                 }
             }

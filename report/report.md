@@ -584,6 +584,31 @@ all user-mode processes have quit.
 init check memory pass.
 ```
 
+### 4.7 Challenge：Copy-on-Write
+
+**负责人：**2411822-刘国全
+
+COW 是 Lab5 的选做大 Challenge。普通 `fork` 直接复制用户页；COW 则让父子进程先共享只读物理页，只有当某个进程尝试写入时才复制该页。
+
+实现要点：
+
+1. `PTE_COW` 使用 `PTE_SOFT` 中的软件位标记 COW 页面。
+2. `dup_mmap()` 调用 `copy_range(..., share=true)`，父子进程共享物理页。
+3. `copy_range()` 共享路径清除 `PTE_W`，并在父子 PTE 上设置 `PTE_COW`，同时增加页面引用计数。
+4. `CAUSE_STORE_PAGE_FAULT` 进入 `do_pgfault()`。
+5. `do_pgfault()` 找到 COW PTE，分配新页、复制旧页内容、建立可写映射，并减少旧页引用计数。
+6. 只读页、非法地址和非 COW 页面不应被错误复制。
+
+测试程序 `user/cowtest.c`：
+
+```text
+父进程初始值 0x1234
+子进程写入 0x5678
+父进程仍应看到 0x1234
+```
+
+当前 COW 代码已编译通过；完整用户态运行需要系统调用、U/S Trap 返回和其他模块合并后再执行。
+
 ---
 
 ## 五、测试与验证
