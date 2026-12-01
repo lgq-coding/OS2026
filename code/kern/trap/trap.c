@@ -96,7 +96,55 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab3 请补充你在lab3中的代码
+//lab3 function2 2411350
+/* ---------------------------------------------------------------
+ * Liu Shuang (2411350): interrupt_handler()
+ * Only interrupts are handled here.
+ * --------------------------------------------------------------- */
+
+/* interrupt_handler - dispatch every supervisor interrupt by tf->cause.
+ *
+ * RISC-V scause: bit63 == 1 means an interrupt (asynchronous), the low
+ * bits hold the interrupt code.  The test harness calls us directly
+ * with a synthetic tf (e.g. cause = 15), so we always mask off bit63
+ * instead of relying on it being set. */
+void
+interrupt_handler(struct trapframe *tf) {
+    uintptr_t cause_code = tf->cause & (((uintptr_t)1 << 63) - 1);
+
+    switch (cause_code) {
+    case IRQ_S_TIMER: {
+        /* 1) one supervisor timer tick */
+        ticks++;
+
+        /* 2) print a statistics line every TICK_NUM ticks */
+        if (ticks % TICK_NUM == 0) {
+            print_ticks();
+        }
+
+        /* 3) re-arm the next timer event, otherwise only one interrupt
+         *    ever arrives */
+        clock_set_next_event();
+
+        /* 4) request a reschedule, so a spinning user process can be
+         *    preempted by the timer (spin / forktest depend on this) */
+        if (current != NULL) {
+            current->need_resched = 1;
+        }
+
+        break;
+    }
+
+    case IRQ_S_SOFT:
+        cprintf("Supervisor software interrupt\n");
+        break;
+
+    default:
+        cprintf("Unknown interrupt: cause %d\n", (int)cause_code);
+        print_trapframe(tf);
+        break;
+    }
+}
 
 //lab5 function1 2411822
 void
