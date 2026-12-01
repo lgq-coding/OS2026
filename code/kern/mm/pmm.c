@@ -12,6 +12,7 @@
 #include <sync.h>
 #include <vmm.h>
 #include <riscv.h>
+#include <proc.h>
 
 // virtual address of physical page array
 struct Page *pages;
@@ -673,4 +674,85 @@ static int get_pgtable_items(size_t left, size_t right, size_t start,
         return perm;
     }
     return 0;
+}
+
+// print_pgdir - print the page directory and page tables of the current
+//               process in a tree-like, indented form.
+//               This is a read-only traversal: no page table entry is
+//               created/modified, no memory is allocated, no TLB flush.
+//
+// The kernel uses a three-level page table (same as get_pte):
+//   pgdir[PDX1] -> PDE -> second table[PDX0] -> PDE -> third table[PTX] -> PTE
+void print_pgdir(void)
+{
+    // Case 2: kernel thread or invalid context - no user page table.
+    if (current == NULL || current->mm == NULL)
+    {
+        cprintf("print_pgdir: current or current->mm is NULL, no user page table.\n");
+        return;
+    }
+
+    pde_t *pgdir = current->mm->pgdir;
+    cprintf("====================print_pgdir========================\n");
+
+    // level 1: iterate over valid PDE1 entries in pgdir
+    size_t pde1_l, pde1_r, start1 = 0;
+    int perm1;
+    while ((perm1 = get_pgtable_items(0, NPDEENTRY, start1, pgdir,
+                                      &pde1_l, &pde1_r)) != 0)
+    {
+        start1 = pde1_r;
+        uintptr_t la1 = (uintptr_t)pde1_l << PDX1SHIFT;
+        uintptr_t end1 = (uintptr_t)pde1_r << PDX1SHIFT;
+        cprintf("PDE1(%03x %03x) %08x-%08x %08x %s\n",
+                (uint32_t)pde1_l, (uint32_t)(pde1_r - 1),
+                (uint32_t)la1, (uint32_t)end1,
+                (uint32_t)PDE_ADDR(pgdir[pde1_l]), perm2str(perm1));
+
+        // 1GiB superpage leaf: the boot page table maps the kernel window
+        // (PDE1=0x1ff) as a leaf. Do not treat it as a pointer to the next
+        // level, otherwise KADDR() produces a non-canonical Sv39 address.
+        if ((pgdir[pde1_l] & (PTE_R | PTE_W | PTE_X)) == 0)
+        {
+            // level 2: second-level table pointed to by this PDE1
+            pde_t *pdt0 = (pde_t *)KADDR(PDE_ADDR(pgdir[pde1_l]));
+            size_t pde0_l, pde0_r, start0 = 0;
+            int perm0;
+            while ((perm0 = get_pgtable_items(0, NPDEENTRY, start0, pdt0,
+                                              &pde0_l, &pde0_r)) != 0)
+            {
+                start0 = pde0_r;
+                uintptr_t la0 = PGADDR(pde1_l, pde0_l, 0, 0);
+                uintptr_t end0 = PGADDR(pde1_l, pde0_r, 0, 0);
+                cprintf("  |-- PDE0(%03x %03x) %08x-%08x %08x %s\n",
+                        (uint32_t)pde0_l, (uint32_t)(pde0_r - 1),
+                        (uint32_t)la0, (uint32_t)end0,
+                        (uint32_t)PDE_ADDR(pdt0[pde0_l]), perm2str(perm0));
+
+                // 2MiB superpage leaf: do not descend either.
+                if ((pdt0[pde0_l] & (PTE_R | PTE_W | PTE_X)) != 0)
+                {
+                    continue;
+                }
+
+                // level 3: third-level page table pointed to by this PDE0,
+                //          group continuous PTEs with the same perm by
+                //          get_pgtable_items
+                pte_t *pt = (pte_t *)KADDR(PDE_ADDR(pdt0[pde0_l]));
+                size_t pte_l, pte_r, startt = 0;
+                int permt;
+                while ((permt = get_pgtable_items(0, NPTEENTRY, startt, pt,
+                                                  &pte_l, &pte_r)) != 0)
+                {
+                    startt = pte_r;
+                    uintptr_t lat = PGADDR(pde1_l, pde0_l, pte_l, 0);
+                    uintptr_t endt = PGADDR(pde1_l, pde0_l, pte_r, 0);
+                    cprintf("    |-- PTE(%03x %03x) %08x-%08x %08x %s\n",
+                            (uint32_t)pte_l, (uint32_t)(pte_r - 1),
+                            (uint32_t)lat, (uint32_t)endt,
+                            (uint32_t)PTE_ADDR(pt[pte_l]), perm2str(permt));
+                }
+            }
+        }
+    }
 }

@@ -781,7 +781,7 @@ repeat:
     {
         bool intr_flag;
         struct proc_struct *proc = NULL, *zombie = NULL;
-        int pid_ret = -1, exit_code = 0;
+        int exit_code = 0;
 
         local_intr_save(intr_flag);
         {
@@ -811,8 +811,7 @@ repeat:
 
             if (zombie != NULL)
             {
-                // 先把 pid / 退出码存到栈上，再释放 PCB
-                pid_ret = zombie->pid;
+                // 先把退出码存到栈上，再释放 PCB
                 exit_code = zombie->exit_code;
                 unhash_proc(zombie);
                 remove_links(zombie);
@@ -828,7 +827,9 @@ repeat:
             {
                 copy_to_user(mm, code_store, &exit_code, sizeof(int));
             }
-            return pid_ret;
+            // ucore 约定：成功回收一个僵尸返回 0，失败才返回负错误码。
+            // 用户库的 wait()/waitpid() 靠这个 0 判断成功。
+            return 0;
         }
 
         if (proc == NULL)
@@ -970,9 +971,9 @@ void proc_run(struct proc_struct *proc)
         local_intr_save(intr_flag);
         {
             current = proc;
-            // Sv39 模式位 + 页目录物理页号（<< 12 位）
-            uintptr_t satp = SATP64_MODE | (next->pgdir >> 12);
-            asm volatile("csrw satp, %0" ::"r"(satp));
+            // 切到 next 的页表。lsatp 内部已经带 Sv39 的 MODE=8，
+            // 不能用 SATP64_MODE（那是掩码 0xF...，写进去 MODE=0xF 非法，会被硬件忽略）。
+            lsatp(next->pgdir);
             asm volatile("sfence.vma");
 
             switch_to(&(prev->context), &(next->context));
