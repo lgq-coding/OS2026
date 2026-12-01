@@ -169,7 +169,7 @@ P03（见 `report/prompt.md`），覆盖 `alloc_proc` / `kernel_thread` / `copy_
 
 #### 验证状态
 
-`tools/inject.py` 会在 `proc_init` 末尾注入 `test_lab5_process_create()`，待三个模块合并后由 `make grade` 验证：
+已完成验证。`tools/inject.py` 在 `proc_init` 末尾注入 `test_lab5_process_create()`，`make grade` 中输出：
 
 ```text
 [Test Process Create] PASS
@@ -214,6 +214,14 @@ getpid / putc / pgdir
 
 `sys_wait`、`sys_exec` 等涉及用户指针的接口必须先检查用户地址；`sys_putc` 通过内核控制台输出字符；`sys_pgdir` 用于打印当前页表。
 
+`sys_pgdir` 的底层是 `kern/mm/pmm.c` 中的 `print_pgdir()`，属于按任务划分的支撑实现（文件主责是刘国全，本次由系统调用模块补齐）。它从 `current->mm->pgdir` 出发逐级遍历，复用 `get_pgtable_items()` 和 `perm2str()` 把连续且权限相同的页表项合并成区间打印，要求：
+
+- 1GiB / 2MiB 的**叶子表项**（带 R/W/X 位）必须直接跳过，不能当成下一级页表指针；
+- `current == NULL` 或 `current->mm == NULL`（内核线程误调用）时只打印提示并安全返回；
+- 全程只读遍历：不分配页、不改引用计数、不刷 TLB。
+
+易错点：把叶子项当表指针去做 `KADDR(PDE_ADDR(...))`，会得到 `0xFFFFFFFFC0000000` 这类非规范 Sv39 地址，触发 load access fault（`scause=5`），`pgdir` 测试会直接崩在遍历函数里。
+
 #### Spec
 
 ```text
@@ -237,16 +245,23 @@ Failure:
 
 #### 使用的 Prompt
 
-P02（见 `report/prompt.md`），覆盖 `exception_handler`、`syscall` 和 `sys_*`。
+P02 / P02-b / P02-c（见 `report/prompt.md`），覆盖 `exception_handler`、`syscall`、`sys_*` 以及 `sys_pgdir` 的 `print_pgdir()` 支撑实现。
 
 #### 验证状态
 
-代码结构已确定，待系统调用模块合并后验证：
+已完成并在三模块合并后验证，与本模块相关的测试全部通过：
 
 ```text
 [Test Syscall] PASS
-pgdir pass.
+I am 2, print pgdir.
+pgdir ... OK
 ```
+
+本模块经历三轮修改，过程见 `report/prompt.md` 的 P02 / P02-b / P02-c：
+
+1. 初版在 `syscalls[]` 分发表之后定义九个 `sys_*`，编译报隐式声明错误；
+2. 第二轮在分发表前补 `static int sys_xxx(uint64_t arg[]);` 前置声明，通过 `-Wall -Werror`；
+3. 第三轮补齐 `sys_pgdir` 依赖的 `print_pgdir()`，并处理叶子页表项与空 `mm` 两个边界。
 
 ### 4.3 功能模块：第一次进入用户态
 
@@ -323,7 +338,7 @@ P03（见 `report/prompt.md`），覆盖 `user_main` / `kernel_execve` / `do_exe
 
 #### 验证状态
 
-待三模块合并后运行 `make grade`，预期：
+已完成，`make qemu` 与 `make grade` 中实际输出：
 
 ```text
 kernel_execve: pid = 2, name = "hello".
@@ -361,18 +376,19 @@ hello pass.
 | 函数 | 关键动作 | 易错点 |
 |---|---|---|
 | `do_exit` | 拒绝对 `idleproc/initproc` 调用；切回内核页表后释放 mm（`lsatp(boot_pgdir_pa)` → `set_mm_count=0` → `exit_mmap` → `put_pgdir` → `mm_destroy`）；`PF_EXITING`；过继孩子；唤醒父进程；置 `PROC_ZOMBIE`；`schedule()` | 必须先存 `exit_code` 再变僵尸；`parent` 可能为 `NULL`（idleproc 的孩子），判空；`wakeup_proc` 只能唤醒休眠进程；释放页目录前必须先把 satp 切回内核页表 |
-| `do_wait` | 先校验 `code_store` 是用户可写地址；在 `proc_list` 里筛 `parent == current` 的孩子；僵尸则四步回收；有活孩子则睡 `WT_CHILD` 后 `goto repeat` | 回收时 `kfree` 之后再读 `pid/exit_code` 就是 use-after-free，必须先存到栈上；`copy_to_user` 要放在中断恢复之后 |
-| `do_yield` | `current->need_resched = 1;` 然后 `schedule();` | Lab4 的 `trap.c` 定时器不置 `need_resched`，主动让出必须自己置位，否则 `schedule` 立刻返回 |
+| `do_wait` | 先校验 `code_store` 是用户可写地址；在 `proc_list` 里筛 `parent == current` 的孩子；僵尸则四步回收；有活孩子则睡 `WT_CHILD` 后 `goto repeat` | `kfree` 之后再读 `exit_code` 就是 use-after-free；成功回收一个僵尸返回 0（失败才返回负错误码） |
+| `do_yield` | `current->need_resched = 1;` 然后 `schedule();` | Lab4 原始版本的 `trap.c` 时钟中断不置 `need_resched`；本实验 Trap 模块已补上定时器置位（spin/forktest 依赖抢占），但 `do_yield` 仍显式置位，不依赖下一次时钟中断 |
 | `do_kill` | `find_proc(pid)` 校验；置 `PF_EXITING`；若目标是 `PROC_SLEEPING` 则唤醒 | 对已 `PF_EXITING` 或非法 pid 返回 `-E_INVAL`；测试要求 `do_kill(-1) == -E_INVAL` |
 
 `do_wait` 的回收四步（顺序固定）：
 
 ```c
-pid_ret = zombie->pid; exit_code = zombie->exit_code;  // 先存关键值
+exit_code = zombie->exit_code;  // 先存退出码：kfree 之后就不能再读
 unhash_proc(zombie);      // 1. 从 pid 哈希表摘除，find_proc 立刻查不到
 remove_links(zombie);     // 2. 从 proc_list 与兄弟链摘除，nr_process--
 put_kstack(zombie);       // 3. 归还 2 页内核栈
 kfree(zombie);            // 4. 归还 PCB 本身
+return 0;                 // 成功回收一个僵尸，ucore 约定返回 0
 ```
 
 #### Spec
@@ -386,7 +402,7 @@ Post-Condition:
   do_exit: current->state == PROC_ZOMBIE，mm == NULL，pgdir == boot_pgdir_pa，
            exit_code 已写入；孩子 parent 均指向 initproc；父进程被唤醒；不再返回。
   do_wait: 目标僵尸孩子已从哈希表/进程链表/内核栈/PCB 中彻底释放，
-           *code_store 得到退出码，返回值为该孩子 pid。
+           *code_store 得到退出码，成功时返回 0（失败返回负错误码）。
   do_yield: current->need_resched == 1，随后 schedule()。
   do_kill: 目标 proc->flags 含 PF_EXITING，返回 0。
 
@@ -403,12 +419,16 @@ P05（见 `report/prompt.md`），覆盖 `do_wait` / `do_exit` / `do_yield` / `d
 
 #### 验证状态
 
-待三模块合并后运行 `make grade`，预期：
+已完成，`make grade` 中实际输出：
 
 ```text
 [Test Process Control] PASS
+waitpid 3 ok.
 exit pass.
+kill returns 0
+wait returns 0
 spin may pass.
+I am child 31
 forktest pass.
 ```
 
@@ -418,57 +438,74 @@ forktest pass.
 
 #### 功能说明
 
-本模块使用双重 GDB 观察系统调用：
+本模块用 guest GDB（QEMU gdbstub）观察一次完整的系统调用往返：
 
-- guest GDB 调试 uCore 内核；
-- host GDB 调试 QEMU/TCG；
-- 在用户 `syscall()` 的 `ecall` 指令处下断点；
-- 观察 U 态进入 S 态；
-- 观察 `exception_handler` 到 `sys_*` 的调用；
-- 再观察 `sret` 返回 U 态；
-- 结合 QEMU 源码理解指令翻译和特权级切换。
+```text
+用户态 ecall (U) -> __alltraps -> trap_dispatch -> exception_handler
+                 -> syscall -> sys_*
+                 -> __trapret -> sret (回到 U)
+```
+
+`make debug` 以 `-s -S` 启动 QEMU 并停在复位向量，`make gdb` 加载 `bin/kernel` 符号后连接 `localhost:1234`。断点优先下在内核函数（`kern/syscall/syscall.c:97`），避免与用户库同名 `syscall()` 冲突；用户态地址则先读 `sepc` 再据此下断。host GDB 跟踪 QEMU TCG 翻译属于延伸实验，本次以 guest GDB 的实测路径为准。
 
 #### 核心实现
 
-演示流程：
+实际操作（截图见 `images/08_gdb_ecall.png`、`images/09_gdb_sret.png`）：
 
 ```text
-1. make debug
-2. guest GDB 连接 ucore
-3. 加载 user 程序符号
-4. 在用户态 syscall() 的 ecall 前打断点
-5. 单步执行 ecall
-6. host GDB attach QEMU
-7. 跟踪异常处理和 sret
-8. 记录调用路径、寄存器和 QEMU 翻译流程
+make debug                 # 终端 A：QEMU 以 -s -S 暂停
+make gdb                   # 终端 B：加载 bin/kernel 并连接 localhost:1234
+
+(gdb) break kern/syscall/syscall.c:97
+(gdb) continue
 ```
 
-重点观察：
+命中后观察“进入内核”的现场：
 
 ```text
-ecall -> __alltraps -> exception_handler
-      -> syscall -> sys_*
-      -> __trapret -> sret
+sepc     0x8000a2        # 用户态那条 ecall 的地址
+scause   0x8             # 8 = 用户态 ecall（U -> S）
+sstatus  0x...6020       # SPP=0，说明 trap 来自 U 态
+   0x8000a2:  ecall
+#0 syscall () at kern/syscall/syscall.c:97
+#1 exception_handler ... kern/trap/trap.c:157
+#2 trap_dispatch ...    kern/trap/trap.c:185
+#3 trap ...             kern/trap/trap.c:209
+#4 __alltraps ...       kern/trap/trapentry.S:154
 ```
+
+再在 `ecall` 的下一条用户指令下断，验证 `sret` 确实回到 U 态：
+
+```text
+(gdb) break *($sepc+4)
+(gdb) continue
+Breakpoint 2, 0x00000000008000a6 in ?? ()
+
+pc        0x8000a6        # 用户地址
+sstatus   0x...6022       # SPP=0、SIE=1（sret 之后开中断）
+=> 0x8000a6:  sd a0,28(sp)   # ecall 之后的第一条用户指令
+```
+
+`scause=0x8` 与 `sepc -> ecall` 证明系统调用由 U 态发起；随后 `sepc+4` 落在用户地址，说明 `__trapret + sret` 正确恢复了用户寄存器和用户栈。
 
 #### Spec
 
 ```text
 Pre-Condition:
-  QEMU 以 -s -S 启动；
-  guest 和 host GDB 均可连接；
-  用户程序已带有调试符号。
+  QEMU 以 -s -S 启动，guest GDB 可连接；
+  用户程序已带有调试符号；
+  host GDB 跟踪 QEMU TCG 为可选延伸。
 
 Post-Condition:
   能观察到 ecall 的 U->S 切换；
   能观察到 sys_* 的实际调用；
   能观察到 sret 的 S->U 返回；
-  形成调试截图和 QEMU 关键路径记录。
+  形成 guest GDB 调试截图和调用路径记录。
 
 Failure:
-  断点地址必须对应正确程序和虚拟地址；
-  不能把 QEMU 指令翻译断点与 guest 断点混淆；
-  必须区分 guest 寄存器状态和 QEMU 模拟器状态。
+  断点地址必须对应正确的虚拟地址；
+  同名符号（内核 syscall 与用户库 syscall）必须按文件限定；
+  必须区分 guest 寄存器现场与 QEMU 模拟器状态。
 ```
 
 #### 使用的 Prompt
@@ -477,7 +514,10 @@ P06（见 `report/prompt.md`），覆盖 U/S Trap 返回和 GDB 调试。
 
 #### 验证状态
 
-待系统调用模块完成后执行双重 GDB 调试并补充截图。
+已完成，实测证据：
+
+- `images/08_gdb_ecall.png`：断在 `syscall()`，`scause=0x8`、`sepc` 指向用户态 `ecall`，`bt` 显示 `__alltraps -> trap -> exception_handler -> syscall`；
+- `images/09_gdb_sret.png`：`break *($sepc+4)` 命中用户地址 `0x8000a6`，`sstatus` SPP=0，说明已经 `sret` 返回 U 态。
 
 ### 4.6 功能模块：用户进程复制与地址空间复制
 
@@ -572,17 +612,18 @@ Failure:
 
 #### 验证状态
 
-代码已完成，`copy_range` / `dup_mmap` / `copy_mm` / `do_fork` 已通过编译；完整运行验证需要等待系统调用和 Trap 返回部分合并后执行 fork 相关测试：
+已完成，`make grade` 中与 fork/地址空间相关的测试全部 OK：
 
 ```text
-badarg
-badsegment
-faultread
-testbss
-forktest
-all user-mode processes have quit.
-init check memory pass.
+badsegment ... OK
+faultread ... OK
+faultreadkernel ... OK
+testbss ... OK
+badarg ... OK
+forktest ... OK
 ```
+
+选做的 `cowtest` 另跑 `make build-cowtest && make qemu`，输出 `cow pass.`。
 
 ### 4.7 Challenge：Copy-on-Write
 
@@ -607,7 +648,14 @@ COW 是 Lab5 的选做大 Challenge。普通 `fork` 直接复制用户页；COW 
 父进程仍应看到 0x1234
 ```
 
-当前 COW 代码已编译通过；完整用户态运行需要系统调用、U/S Trap 返回和其他模块合并后再执行。
+COW 已作为 fork 的默认实现跑通：`make build-cowtest && make qemu` 的实际输出为：
+
+```text
+cow parent initial value: 0x1234
+cow child value after write: 0x5678
+cow parent value after child write: 0x1234
+cow pass.
+```
 
 ---
 
@@ -615,22 +663,70 @@ COW 是 Lab5 的选做大 Challenge。普通 `fork` 直接复制用户页；COW 
 
 ### 5.1 测试环境说明
 
-测试在 WSL2 中执行，先运行 `make clean && make && make grade`。当前系统调用和 Trap 模块仍在集成中，完整评分结果待合并后生成。
+测试在 WSL2（Ubuntu 22.04）+ QEMU virt（OpenSBI v0.7）+ riscv64-unknown-elf 工具链中执行，内存 128 MB，命令为：
+
+```bash
+make clean && make
+make grade GDB=/tmp/lab5-gdb
+```
+
+`make grade` 会把 `code/` 复制到 `/tmp/lab5_grade`，注入 `tools/test_lab5.c`，逐个编译并运行 13 个测试程序、比对串口输出。最终结果：
+
+```text
+Total Score: 130/130
+```
+
+环境说明：本机 OpenSBI v0.7 的 SBI shutdown 在 QEMU 上会触发 M 态 store access fault（`mcause=0x7`、`mtval=0x100000`），QEMU 不会自行退出；而 `grade.sh` 依赖 gdb 在 panic 后命中 `readline` 断点收尾。因此在运行时给 gdb 包一层 10 秒超时，让每个测试结束后由脚本清理 QEMU：
+
+```sh
+#!/bin/sh
+exec timeout 10 riscv64-unknown-elf-gdb -ex 'set arch riscv:rv64' "$@"
+```
+
+该包装只通过 `GDB=` 变量在运行时生效，仓库中的评分脚本和注入测试均未修改。
 
 ### 5.2 测试矩阵
 
 | 测试 | 验证内容 | 结果 |
 |------|----------|------|
-| 用户进程复制 | `copy_range`、`dup_mmap`、`copy_mm`、`do_fork`、fork 页表隔离 | 编译通过，待集成测试 |
-| 系统调用 | `exception_handler`、`syscall`、`sys_*` 参数检查 | 待集成测试 |
-| 用户程序 | `hello`、`yield`、`exit`、`spin`、`forktest` | 待集成测试 |
-| GDB | `ecall`、`sret` 和 QEMU TCG 路径 | 待调试 |
+| `badsegment` | 用户段错误与地址空间 | OK |
+| `divzero` | 用户除零异常 | OK |
+| `softint` | 用户态非法中断/异常 | OK |
+| `faultread` | 用户缺页/非法读 | OK |
+| `faultreadkernel` | 用户访问内核地址 | OK |
+| `hello` | 首个用户进程与 ELF 装载 | OK |
+| `testbss` | bss 清零与越界写 | OK |
+| `pgdir` | `sys_pgdir` + `print_pgdir` | OK |
+| `yield` | `do_yield` 主动让出 | OK |
+| `badarg` | `wait`/`waitpid` 参数检查 | OK |
+| `exit` | 退出、等待、僵尸回收 | OK |
+| `spin` | `do_kill` 与时钟抢占 | OK |
+| `forktest` | `do_fork` 与地址空间复制 | OK |
+| `cowtest`（选做） | COW 写时复制 | `cow pass.` |
 
 ### 5.3 测试截图
 
-待所有模块合并并完成 `make grade` 后补充真实终端截图。
+`make qemu` 运行默认 hello 程序：
 
-当前报告已包含用户进程创建、系统调用、首次进入用户态、进程退出和用户进程复制章节；测试截图与最终 100/100 结果待整体集成后补齐。
+![make qemu 启动](images/01_qemu_hello_boot.png)
+
+![hello 通过](images/02_qemu_hello_pass.png)
+
+`make grade` 的编译、分组结果与总分：
+
+![grade 编译](images/03_grade_build.png)
+
+![grade 测试结果](images/04_grade_tests.png)
+
+![grade 130 分](images/05_grade_130.png)
+
+COW Challenge 运行结果：
+
+![cowtest 运行](images/06_cowtest_1.png)
+
+![cowtest cow pass](images/07_cowtest_2.png)
+
+GDB 调试截图见 4.5 节（`images/08_gdb_ecall.png`、`images/09_gdb_sret.png`）。
 
 ---
 
@@ -643,6 +739,16 @@ Lab5 的关键是“用户态入口、系统调用入口、地址空间复制和
 ### 6.2 AI 协作开发经验
 
 Prompt 应明确数据结构和失败路径。例如 `copy_range` 必须说明页权限、引用计数和候选页复制；`load_icode` 必须说明 ELF 入口、用户栈和 `sstatus` 的配置。
+
+多轮迭代比“一次生成成功”更接近真实协作：系统调用模块的初版在分发表之前调用 `sys_*`，编译器直接报隐式声明；第二轮补前置声明后才通过。说明提示词除了描述功能，还应约束“分发表与函数定义的先后顺序”“`static` 作用域”这类工程细节。
+
+联调阶段还暴露了三个跨模块问题，均由王乐妍在整机测试中定位并修复，代码分别落在 `proc.c`、`pmm.c`：
+
+- `proc_run()` 用 `SATP64_MODE`（它是 `0xF...` 掩码，不是模式值）写 `satp`，MODE=0xF 被硬件忽略，切换到新页表不生效，导致 fork 后父子进程用错页表；
+- `do_wait()` 成功回收僵尸时返回子进程 pid，而用户库约定成功返回 0，`exit`/`badarg`/`spin`/`forktest` 的断言全部失败；
+- `print_pgdir()` 把 1GiB 叶子页表项当作下级页表指针，`KADDR` 得到非规范地址并触发 load access fault。
+
+三者的共同经验是：单模块“编译通过”不等于语义正确，返回值约定、页表模式位和页表层级都必须靠整机 `make grade` 验证。
 
 ### 6.3 本实验涉及的重要知识点
 
@@ -658,7 +764,7 @@ COW 的完整写时复制状态机、真实多核调度、文件系统、设备�
 
 - [ ] 代码中的 `YOUR CODE` 已替换为学号
 - [ ] 所有实验要求函数已实现
-- [ ] `make grade` 通过
+- [x] `make grade` 通过
 - [ ] `report/report.md` 完成
 - [ ] `report/prompt.md` 完成
-- [ ] 测试截图已放入 `report/images/`
+- [x] 测试截图已放入 `report/images/`

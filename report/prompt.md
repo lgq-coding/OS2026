@@ -7,13 +7,15 @@
 | 编号 | 负责人 | 功能模块 | 结果 |
 |------|--------|----------|------|
 | P01 | 刘国全 | Lab2 PMM / Lab4 页表依赖迁移 | 编译通过，PMM 专用验证通过 |
-| P02 | 王乐妍 | 系统调用入口与 `sys_*` 分发 | 待验证 |
-| P03 | **刘爽** | 第一个用户进程与 ELF 装载 | 代码完成，语法检查通过，待合并运行 |
-| P04 | 刘国全 | 用户进程复制与地址空间复制 | 代码完成，待集成测试 |
-| P05 | **刘爽** | 进程退出 / 等待 / 让出 / 终止 | 代码完成，语法检查通过，待合并运行 |
-| P06 | 王乐妍 | U/S Trap 返回与 GDB 调试 | 待验证 |
-| P07 | 刘国全 | COW Challenge（选做） | 已实现，待集成测试 |
-| P08 | 全员 | 报告、截图与最终验证 | 待统稿 |
+| P02 | 王乐妍 | 系统调用入口与 `sys_*` 分发（初版） | 编译失败：`sys_*` 隐式声明 |
+| P02-b | 王乐妍 | 补 `sys_*` 前置声明（第二轮修改） | 编译通过，`[Test Syscall] PASS` |
+| P02-c | 王乐妍 | `print_pgdir()`（第三轮修改，`sys_pgdir` 底层） | `pgdir` 测试通过 |
+| P03 | **刘爽** | 第一个用户进程与 ELF 装载 | 合并后 `hello pass.` |
+| P04 | 刘国全 | 用户进程复制与地址空间复制 | 合并后 fork 类测试通过 |
+| P05 | **刘爽** | 进程退出 / 等待 / 让出 / 终止 | 合并后 `exit`/`spin`/`forktest` 通过 |
+| P06 | 王乐妍 | U/S Trap 返回与 GDB 调试 | 实测 ecall/sret，截图见报告 4.5 |
+| P07 | 刘国全 | COW Challenge（选做） | `cowtest` 输出 `cow pass.` |
+| P08 | 全员 | 报告、截图与最终验证 | `make grade` 130/130，截图已收齐 |
 
 ---
 
@@ -137,7 +139,100 @@ Failure：
 
 ### 结果
 
-代码结构已准备，待与 Trap 和进程模块合并后运行 `[Test Syscall] PASS`。
+初版实现完成后编译失败：分发表写在九个 `sys_*` 定义之前，编译器按隐式声明处理，`-Wall -Werror` 下直接失败。第二轮补前置声明（P02-b）后通过，合并后 `[Test Syscall] PASS`；第三轮补齐 `sys_pgdir` 依赖的 `print_pgdir()`（P02-c），`pgdir` 测试通过。
+
+---
+
+## P02-b：补 `sys_*` 前置声明（第二轮修改）
+
+**负责人：**2413423-王乐妍
+
+**使用目的：**修复初版 `syscall.c` 的编译错误，使其在 `-Wall -Werror` 下通过。
+
+### Prompt
+
+```text
+[PROMPT]
+出现了未声明报错，在 syscalls[] 分发表之前为九个 sys_* 函数添加
+static int sys_xxx(uint64_t arg[]); 前置声明；或将分发表与 NUM_SYSCALLS
+宏移至九个函数定义之后、syscall() 之前。保持分发表结构、函数签名和
+static 作用域不变。
+
+[RELY]
+- 现有 syscalls[] 分发表与 NUM_SYSCALLS 宏
+- 九个 sys_* 函数定义
+- GNU C99 + -Wall -Werror
+
+[GUARANTEE]
+- syscall.c 编译通过
+- 分发表结构与九个接口签名不变
+
+[SPECIFICATION]
+Pre-Condition：
+  分发表位于 sys_* 定义之前，编译器按隐式声明处理并报错。
+
+Post-Condition：
+  在分发表前补前置声明（或调整分发表与定义的顺序），
+  编译无警告，syscall() 的行为不变。
+
+Failure：
+  不得把 sys_* 改为非 static；
+  不得修改分发表结构和测试代码。
+```
+
+### 结果
+
+补上前置声明后编译通过；与 Trap、进程模块合并后 `[Test Syscall] PASS`。
+
+---
+
+## P02-c：`print_pgdir()`（第三轮修改，`sys_pgdir` 底层）
+
+**负责人：**2413423-王乐妍
+
+**使用目的：**为 `sys_pgdir` 提供页表打印实现，使 `pgdir` 测试程序能正常执行并退出。
+
+### Prompt
+
+```text
+[PROMPT]
+修改 kern/mm/pmm.c，在文件末尾实现 print_pgdir()：从 current->mm->pgdir
+出发逐级遍历页目录和页表，用 get_pgtable_items() 找出连续且权限相同的
+有效表项区间，逐级缩进打印“起始-结束线性地址、物理地址、权限字符串”。
+只做只读遍历，不分配页、不改引用计数、不刷 TLB。current 或 current->mm
+为 NULL 时打印提示后安全返回。不得改动 pmm.h、syscall.c、trap.c 等其他文件。
+
+[RELY]
+- void print_pgdir(void)（pmm.h 已声明）
+- static const char *perm2str(int perm)
+- static int get_pgtable_items(...)
+- NPDEENTRY / NPTEENTRY / PGSIZE / PTSIZE / PDX1SHIFT / PDX0SHIFT / PTXSHIFT
+- PDE_ADDR / KADDR / PGADDR
+- PTE_V / PTE_U / PTE_R / PTE_W / PTE_X
+- current->mm->pgdir
+
+[GUARANTEE]
+- 只新增 print_pgdir() 及必要的 static 辅助函数
+- 不修改已有的 perm2str、get_pgtable_items、copy_range 等函数
+
+[SPECIFICATION]
+Pre-Condition：
+  处于内核态，由 sys_pgdir 调用，页表结构完好。
+
+Post-Condition：
+  打印所有有效映射区间后正常返回；
+  页目录、页表、引用计数和 TLB 均不被修改；
+  内核线程误调用（mm == NULL）时安全返回。
+
+Failure：
+  1GiB/2MiB 叶子表项必须跳过，否则 KADDR(PDE_ADDR(...)) 会得到
+  非规范 Sv39 地址并触发 load access fault；
+  任意一级无有效表项时跳过，不视为错误。
+```
+
+### 结果
+
+实现后 `pgdir` 测试通过（`I am 2, print pgdir.` + `init check memory pass.`）。首版把 1GiB 叶子项当作下级页表指针，触发 `scause=5`；加入叶子判定后修复。实现位于 `pmm.c`，属跨文件支撑。
 
 ---
 
@@ -361,7 +456,7 @@ Post-Condition：
 do_exit：mm==NULL、pgdir==boot_pgdir_pa、flags 含 PF_EXITING、state==PROC_ZOMBIE、
          孩子 parent 全指向 initproc、父进程被唤醒、函数不返回。
 do_wait：僵尸孩子从 hash_list/proc_list/内核栈/PCB 彻底释放，*code_store 得到
-         退出码，返回该孩子 pid。
+         退出码，成功时返回 0（失败返回负错误码）。
 do_yield：need_resched==1 且 schedule() 返回 0。
 do_kill：目标 flags 含 PF_EXITING，返回 0。
 
@@ -376,7 +471,7 @@ do_kill pid 非法或目标已在退出 -> -E_INVAL；
 
 - 四个函数实现完毕，`do_wait` 采用“在 `proc_list` 中按 `parent` 筛选”而非手工遍历 `cptr` 兄弟链，降低链表维护出错风险。
 - `gcc -fsyntax-only` 零 error 零 warning。
-- 预期测试：`[Test Process Control] PASS`、`exit pass.`、`spin may pass.`、`forktest pass.`（需合并后运行）。
+- 合并后实测：`[Test Process Control] PASS`、`exit pass.`、`spin may pass.`、`forktest pass.`；其中 `do_wait` 成功时按 ucore 约定返回 0（初版返回子进程 pid，导致四个 wait 相关测试断言失败）。
 
 ## P06：U/S Trap 返回与 GDB 调试
 
@@ -424,7 +519,7 @@ Failure：
 
 ### 结果
 
-待与王乐妍的系统调用代码合并后完成 GDB 截图和 QEMU 路径记录。
+已用 guest GDB 完成实测：`break kern/syscall/syscall.c:97` 命中时 `scause=0x8`、`sepc` 指向用户态 `ecall`，`bt` 显示 `__alltraps -> trap -> exception_handler -> syscall`；再执行 `break *($sepc+4)`，命中用户地址 `0x8000a6`，`sstatus` 的 SPP=0，证明 `sret` 已返回 U 态。截图见 `report/images/08_gdb_ecall.png` 和 `09_gdb_sret.png`。
 
 ---
 
@@ -473,7 +568,7 @@ Failure：
 
 ### 结果
 
-已实现 COW 标记、`copy_range(..., share=true)` 共享路径和 `do_pgfault()`；新增 `user/cowtest.c` 作为父子进程写时复制测试。完整运行需要系统调用和 Trap 模块合并后执行：
+已实现 COW 标记、`copy_range(..., share=true)` 共享路径和 `do_pgfault()`；新增 `user/cowtest.c` 作为父子进程写时复制测试。合并后在系统调用与 Trap 模块支持用户态运行的前提下，`make build-cowtest && make qemu` 实测输出：
 
 ```text
 cow parent initial value: 0x1234
