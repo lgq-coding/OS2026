@@ -67,7 +67,11 @@ sys_putc(int64_t c) {
 }
 
 int
+sys_puts(const char *s, int64_t len) {
+    return syscall(SYS_puts, s, len);
+}
+
+int
 sys_pgdir(void) {
     return syscall(SYS_pgdir);
 }
-

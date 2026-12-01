@@ -750,7 +750,10 @@ load_icode(struct mm_struct *mm, unsigned char *binary, size_t size)
     memset(tf, 0, sizeof(struct trapframe));
     tf->epc = elf->e_entry;
     tf->gpr.sp = USTACKTOP;
-    tf->status = (read_csr(sstatus) & ~SSTATUS_SPP) | SSTATUS_SPIE;
+    // 首次用户态返回不经过真实 Trap，必须主动关闭 SIE；否则 __trapret
+    // 写回 sstatus 后、执行 sret 前可能被时钟中断打断，覆盖 sepc/sstatus。
+    tf->status = (read_csr(sstatus) &
+                  ~(SSTATUS_SPP | SSTATUS_SIE)) | SSTATUS_SPIE;
     tf->gpr.a0 = 0;
     return 0;
 }

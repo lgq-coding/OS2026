@@ -20,10 +20,11 @@
 #define SYS_shmem           22
 #define SYS_putc            30
 #define SYS_pgdir           31
+/* lab5: write one user buffer in a single atomic console operation. */
+#define SYS_puts            32
 
 /* SYS_fork flags */
 #define CLONE_VM            0x00000100  // set if VM shared between processes
 #define CLONE_THREAD        0x00000200  // thread group
 
 #endif /* !__LIBS_UNISTD_H__ */
-

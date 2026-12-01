@@ -209,10 +209,13 @@ case CAUSE_USER_ECALL:
 
 ```text
 exit / fork / wait / exec / yield / kill
-getpid / putc / pgdir
+getpid / putc / puts / pgdir
 ```
 
-`sys_wait`、`sys_exec` 等涉及用户指针的接口必须先检查用户地址；`sys_putc` 通过内核控制台输出字符；`sys_pgdir` 用于打印当前页表。
+`sys_wait`、`sys_exec`、`sys_puts` 等涉及用户指针的接口必须先检查用户地址；
+`sys_putc` 通过内核控制台输出字符；`sys_puts` 在一次系统调用内输出完整用户
+缓冲区，供用户态 `cprintf` 保证一行输出不会被时钟抢占打散；`sys_pgdir`
+用于打印当前页表。
 
 `sys_pgdir` 的底层是 `kern/mm/pmm.c` 中的 `print_pgdir()`，属于按任务划分的支撑实现（文件主责是刘国全，本次由系统调用模块补齐）。它从 `current->mm->pgdir` 出发逐级遍历，复用 `get_pgtable_items()` 和 `perm2str()` 把连续且权限相同的页表项合并成区间打印，要求：
 
@@ -250,7 +253,8 @@ Failure:
 
 #### 使用的 Prompt
 
-P02 / P02-b / P02-c（见 `report/prompt.md`），覆盖 `exception_handler`、`syscall`、`sys_*` 以及 `sys_pgdir` 的 `print_pgdir()` 支撑实现。
+P02 / P02-b / P02-c / P09（见 `report/prompt.md`），覆盖 `exception_handler`、
+`syscall`、`sys_*`、`sys_pgdir` 的支撑实现以及原子输出系统调用 `sys_puts`。
 
 #### 验证状态
 
@@ -668,20 +672,30 @@ cow pass.
 
 ### 5.1 测试环境说明
 
-测试在 WSL2（Ubuntu 22.04）+ QEMU 4.1.1 调试版 + riscv64-unknown-elf 工具链中执行，内存 128 MB，使用课程提供的原始评分脚本：
+测试在 WSL2（Ubuntu 22.04）+ QEMU 4.1.1 调试版 + riscv64-unknown-elf 工具链中执行，内存 128 MB。评分项与判定逻辑保持课程版本不变，仅将 `code/Makefile` 和 `code/tools/grade.sh` 使用的 QEMU 可执行文件固定为课程调试版：
 
 ```bash
 make clean && make
-make grade QEMU=$HOME/riscv/bin/qemu-system-riscv64-4.1.1-debug
+make grade
 ```
 
-`code/tools/grade.sh` 没有被修改；`make grade` 会把 `code/` 复制到 `/tmp/lab5_grade`，注入 `tools/test_lab5.c`，逐个编译并运行 13 个测试程序、比对串口输出。最终结果：
+`make grade` 会把 `code/` 复制到 `/tmp/lab5_grade`，注入 `tools/test_lab5.c`，逐个编译并运行 13 个测试程序、比对串口输出。最终结果：
 
 ```text
 Total Score: 130/130
 ```
 
-评分脚本 `code/tools/grade.sh` 保持原始版本；QEMU 通过命令行变量指定，没有修改脚本。若使用系统 QEMU 5.1 自带的 OpenSBI 0.7，SBI shutdown 可能触发 M 态 store access fault（`mcause=0x7`、`mtval=0x100000`），这是模拟器收尾环境问题，不影响评分脚本和内核功能。
+`code/Makefile` 和 `code/tools/grade.sh` 中使用的 QEMU 均已指向课程调试版；评分项和判定逻辑没有修改。若使用系统 QEMU 5.1 自带的 OpenSBI 0.7，SBI shutdown 可能触发 M 态 store access fault（`mcause=0x7`、`mtval=0x100000`），这是模拟器收尾环境问题，不影响评分脚本和内核功能。
+
+评分曾偶发 `123/130`，日志表现为 `forktest` 的 `I am child 0` 一整行
+被其他子进程输出拆开。根因是用户态 `cprintf` 逐字符执行 `sys_putc`，
+时钟抢占可能发生在两个字符的系统调用之间。修复方式是：用户态格式化时
+先写入 128 字节缓冲，换行或缓冲满时通过新增的 `SYS_puts` 一次提交，内核
+在一次系统调用内完成输出。与此同时，首次从内核线程通过人工 trapframe
+进入用户态时清除 `sstatus.SIE`，并让 `RESTORE_ALL` 在写回 `sstatus` 前
+设置好 `sscratch`，避免 `sret` 前被嵌套中断覆盖 `sepc/sstatus`。修复后
+完整评分连续通过，且 `forktest` 单独重复 20 次均得到完整的 32 行子进程
+输出。
 
 ### 5.2 测试矩阵
 
@@ -699,7 +713,7 @@ Total Score: 130/130
 | `badarg` | `wait`/`waitpid` 参数检查 | OK |
 | `exit` | 退出、等待、僵尸回收 | OK |
 | `spin` | `do_kill` 与时钟抢占 | OK |
-| `forktest` | `do_fork` 与地址空间复制 | OK |
+| `forktest` | 并发 `do_fork`、等待回收与整行串口输出 | OK |
 | `cowtest`（选做） | COW 写时复制 | `cow pass.` |
 
 ### 5.3 测试截图
@@ -710,13 +724,11 @@ Total Score: 130/130
 
 ![hello 通过](images/02_qemu_hello_pass.png)
 
-`make grade` 的编译、分组结果与总分：
+`make grade` 的编译过程与全部测试结果（含最终 130/130）：
 
 ![grade 编译](images/03_grade_build.png)
 
-![grade 测试结果](images/04_grade_tests.png)
-
-![grade 130 分](images/05_grade_130.png)
+![grade 全部测试通过](images/04_grade_tests.png)
 
 COW Challenge 运行结果：
 

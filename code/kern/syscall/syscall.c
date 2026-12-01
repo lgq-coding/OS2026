@@ -18,6 +18,7 @@ static int sys_yield(uint64_t arg[]);
 static int sys_kill(uint64_t arg[]);
 static int sys_getpid(uint64_t arg[]);
 static int sys_putc(uint64_t arg[]);
+static int sys_puts(uint64_t arg[]);
 static int sys_pgdir(uint64_t arg[]);
 
 static int (*syscalls[])(uint64_t arg[]) = {
@@ -29,6 +30,7 @@ static int (*syscalls[])(uint64_t arg[]) = {
     [SYS_kill]              sys_kill,
     [SYS_getpid]            sys_getpid,
     [SYS_putc]              sys_putc,
+    [SYS_puts]              sys_puts,
     [SYS_pgdir]             sys_pgdir,
 };
 
@@ -84,6 +86,24 @@ static int
 sys_putc(uint64_t arg[]) {
     cputchar((int)arg[0]);
     return 0;
+}
+
+/* Write a complete user string while kernel interrupts are disabled.  User
+ * printf buffers one line and uses this syscall so timer preemption cannot
+ * interleave characters from different processes. */
+static int
+sys_puts(uint64_t arg[]) {
+    const char *buf = (const char *)arg[0];
+    size_t len = (size_t)arg[1];
+    struct mm_struct *mm = current->mm;
+
+    if (mm == NULL || !user_mem_check(mm, (uintptr_t)buf, len, 0)) {
+        return -E_INVAL;
+    }
+    for (size_t i = 0; i < len; i++) {
+        cputchar(buf[i]);
+    }
+    return (int)len;
 }
 
 static int

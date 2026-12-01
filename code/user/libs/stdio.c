@@ -2,14 +2,33 @@
 #include <stdio.h>
 #include <syscall.h>
 
-/* *
- * cputch - writes a single character @c to stdout, and it will
- * increace the value of counter pointed by @cnt.
- * */
+#define PRINT_BUF_SIZE 128
+
+struct print_buf {
+    char data[PRINT_BUF_SIZE];
+    int len;
+    int cnt;
+};
+
 static void
-cputch(int c, int *cnt) {
-    sys_putc(c);
-    (*cnt) ++;
+flush_print_buf(struct print_buf *buf) {
+    if (buf->len != 0) {
+        sys_puts(buf->data, buf->len);
+        buf->len = 0;
+    }
+}
+
+/* Buffer one formatted output operation and flush it with a single syscall.
+ * A newline also forces a flush so concurrent processes cannot interleave
+ * characters within one output line. */
+static void
+cputch(int c, void *putdat) {
+    struct print_buf *buf = putdat;
+    buf->data[buf->len++] = (char)c;
+    buf->cnt++;
+    if (c == '\n' || buf->len == PRINT_BUF_SIZE) {
+        flush_print_buf(buf);
+    }
 }
 
 /* *
@@ -23,9 +42,10 @@ cputch(int c, int *cnt) {
  * */
 int
 vcprintf(const char *fmt, va_list ap) {
-    int cnt = 0;
-    vprintfmt((void*)cputch, &cnt, fmt, ap);
-    return cnt;
+    struct print_buf buf = { .len = 0, .cnt = 0 };
+    vprintfmt(cputch, &buf, fmt, ap);
+    flush_print_buf(&buf);
+    return buf.cnt;
 }
 
 /* *
@@ -51,12 +71,5 @@ cprintf(const char *fmt, ...) {
  * */
 int
 cputs(const char *str) {
-    int cnt = 0;
-    char c;
-    while ((c = *str ++) != '\0') {
-        cputch(c, &cnt);
-    }
-    cputch('\n', &cnt);
-    return cnt;
+    return cprintf("%s\n", str);
 }
-

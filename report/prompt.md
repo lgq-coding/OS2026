@@ -16,6 +16,7 @@
 | P06 | 王乐妍 | U/S Trap 返回与 GDB 调试 | 实测 ecall/sret，截图见报告 4.5 |
 | P07 | 刘国全 | COW Challenge（选做） | `cowtest` 输出 `cow pass.` |
 | P08 | 全员 | 报告、截图与最终验证 | `make grade` 130/130，截图已收齐 |
+| P09 | 刘国全 | 评分输出的时序稳定性修复 | 完整评分稳定通过，`forktest` 连续 20 次通过 |
 
 ---
 
@@ -576,5 +577,60 @@ cow child value after write: 0x5678
 cow parent value after child write: 0x1234
 cow pass.
 ```
+
+---
+
+## P09：评分结果的时序稳定性修复
+
+**负责人：**2411822-刘国全
+
+**使用目的：**定位 `make grade` 偶发 `123/130` 的问题，在不修改评分项和测试程序的前提下修复输出与 Trap 返回的时序隐患。
+
+### Prompt
+
+```text
+[PROMPT]
+make grade 多数时候为 130/130，但偶发 123/130。失败项不固定，实际日志中
+forktest 的多个子进程输出发生字符交错，例如 'I amI am child 4' 和
+' child 0'，导致评分脚本找不到完整的 'I am child 0'。请结合时钟抢占、
+用户态 cprintf、sys_putc、Trap 返回和 QEMU 时序定位根因并修复。不要修改
+grade.sh 的评分项、测试程序和判定逻辑来规避问题。
+
+[RELY]
+- user/libs/stdio.c、user/libs/syscall.c
+- kern/syscall/syscall.c、libs/unistd.h
+- kern/trap/trapentry.S
+- kern/process/proc.c 中 load_icode 构造的首次用户态 trapframe
+- sstatus.SIE/SPIE/SPP、sscratch、sepc、sret
+
+[GUARANTEE]
+- 用户态 cprintf 的完整输出不会因时钟抢占而与其他进程逐字符交错
+- 人工 trapframe 返回用户态前不会被嵌套中断破坏现场
+- 保持原有系统调用、测试程序和评分判定不变
+
+[SPECIFICATION]
+Pre-Condition：
+  forktest 创建 32 个并发子进程；时钟中断可以抢占用户进程；
+  首次用户态返回复用内核线程中构造的 trapframe。
+
+Post-Condition：
+  每次 cprintf 的输出作为一个整体提交；
+  32 条 'I am child N' 均为完整独立行；
+  进入 sret 前 SIE=0，RESTORE_ALL 先设置 sscratch 再恢复 sstatus；
+  make grade 稳定得到 130/130。
+
+Failure：
+  不能通过修改评分正则、删除测试输出或关闭所有抢占来掩盖问题；
+  不能改变 U/S 返回时的用户栈和内核栈恢复语义。
+```
+
+### 结果
+
+复现到了真实的 `123/130`，失败原因是用户态 `cprintf` 每个字符单独执行
+`sys_putc`，时钟中断可能发生在字符之间。将用户态格式输出先放入 128 字节
+缓冲，并在换行时通过 `SYS_puts` 一次性写出；`sys_puts` 在同一个陷入内核
+的上下文中调用 `cputchar`，因此整行输出不会被抢占。另修复首次用户态
+`trapframe` 未清除 `sstatus.SIE` 以及 `RESTORE_ALL` 写入顺序的问题。修复后
+`forktest` 连续运行 20 次均输出完整的 32 行子进程信息，完整评分稳定通过。
 
 ---

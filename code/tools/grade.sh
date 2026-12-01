@@ -42,7 +42,7 @@ gdbport='1234'
 gdb_in="$(make_print GRADE_GDB_IN)"
 
 ## qemu & qemuopts
-qemu="$(make_print qemu)"
+qemu="$HOME/riscv/bin/qemu-system-riscv64-4.1.1-debug"
 
 qemu_out="$(make_print GRADE_QEMU_OUT)"
 
