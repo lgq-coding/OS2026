@@ -157,11 +157,25 @@ exception_handler(struct trapframe *tf)
         syscall();
         break;
 
+    case CAUSE_FETCH_PAGE_FAULT:
+    case CAUSE_LOAD_PAGE_FAULT:
     case CAUSE_STORE_PAGE_FAULT:
+        /*
+         * Store faults may be COW faults and must go through do_pgfault().
+         * Load/fetch faults in this experiment are invalid user accesses:
+         * terminate the user process instead of returning to the same
+         * faulting instruction forever.  A valid demand-paging VMA is not
+         * present in Lab5, so do_pgfault() returns -E_INVAL for these cases.
+         */
         if (current != NULL && current->mm != NULL &&
             do_pgfault(current->mm, tf->cause, tf->tval) == 0)
         {
             break;
+        }
+        if (current != NULL && !trap_in_kernel(tf))
+        {
+            current->flags |= PF_EXITING;
+            do_exit(-E_KILLED);
         }
         print_trapframe(tf);
         break;

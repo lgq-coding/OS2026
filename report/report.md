@@ -243,6 +243,11 @@ Failure:
   sys_exit 成功后不返回用户态。
 ```
 
+此外，异常处理还覆盖 `CAUSE_FETCH_PAGE_FAULT`、`CAUSE_LOAD_PAGE_FAULT` 和
+`CAUSE_STORE_PAGE_FAULT`。写异常先交给 `do_pgfault()` 处理 COW；无效的
+用户读/取指/写异常会设置 `PF_EXITING` 并调用 `do_exit(-E_KILLED)`，避免
+反复返回同一条出错指令。
+
 #### 使用的 Prompt
 
 P02 / P02-b / P02-c（见 `report/prompt.md`），覆盖 `exception_handler`、`syscall`、`sys_*` 以及 `sys_pgdir` 的 `print_pgdir()` 支撑实现。
@@ -663,27 +668,20 @@ cow pass.
 
 ### 5.1 测试环境说明
 
-测试在 WSL2（Ubuntu 22.04）+ QEMU virt（OpenSBI v0.7）+ riscv64-unknown-elf 工具链中执行，内存 128 MB，命令为：
+测试在 WSL2（Ubuntu 22.04）+ QEMU 4.1.1 调试版 + riscv64-unknown-elf 工具链中执行，内存 128 MB，使用课程提供的原始评分脚本：
 
 ```bash
 make clean && make
-make grade GDB=/tmp/lab5-gdb
+make grade QEMU=$HOME/riscv/bin/qemu-system-riscv64-4.1.1-debug
 ```
 
-`make grade` 会把 `code/` 复制到 `/tmp/lab5_grade`，注入 `tools/test_lab5.c`，逐个编译并运行 13 个测试程序、比对串口输出。最终结果：
+`code/tools/grade.sh` 没有被修改；`make grade` 会把 `code/` 复制到 `/tmp/lab5_grade`，注入 `tools/test_lab5.c`，逐个编译并运行 13 个测试程序、比对串口输出。最终结果：
 
 ```text
 Total Score: 130/130
 ```
 
-环境说明：本机 OpenSBI v0.7 的 SBI shutdown 在 QEMU 上会触发 M 态 store access fault（`mcause=0x7`、`mtval=0x100000`），QEMU 不会自行退出；而 `grade.sh` 依赖 gdb 在 panic 后命中 `readline` 断点收尾。因此在运行时给 gdb 包一层 10 秒超时，让每个测试结束后由脚本清理 QEMU：
-
-```sh
-#!/bin/sh
-exec timeout 10 riscv64-unknown-elf-gdb -ex 'set arch riscv:rv64' "$@"
-```
-
-该包装只通过 `GDB=` 变量在运行时生效，仓库中的评分脚本和注入测试均未修改。
+评分脚本 `code/tools/grade.sh` 保持原始版本；QEMU 通过命令行变量指定，没有修改脚本。若使用系统 QEMU 5.1 自带的 OpenSBI 0.7，SBI shutdown 可能触发 M 态 store access fault（`mcause=0x7`、`mtval=0x100000`），这是模拟器收尾环境问题，不影响评分脚本和内核功能。
 
 ### 5.2 测试矩阵
 
@@ -762,7 +760,7 @@ COW 的完整写时复制状态机、真实多核调度、文件系统、设备�
 
 ## 七、提交检查
 
-- [ ] 代码中的 `YOUR CODE` 已替换为学号
+- [x] 代码中的 `YOUR CODE` 已替换为学号
 - [ ] 所有实验要求函数已实现
 - [x] `make grade` 通过
 - [ ] `report/report.md` 完成
