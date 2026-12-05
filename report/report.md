@@ -793,7 +793,425 @@ dirtycow parent value after child write: 0x5678
 dirtycow vulnerable: child changed the shared page.
 ```
 
-#### 4.7.7 COW/Dirty COW 状态转换
+#### 4.7.7 实现与测试代码（完整）
+
+PTE 标记定义（`kern/mm/mmu.h`）：
+
+```c
+#define PTE_SOFT 0x300
+#define PTE_COW  0x100
+```
+
+`copy_range()` 的完整实现（`kern/mm/pmm.c`）：
+
+```c
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    uintptr_t begin = start;
+    do
+    {
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep == NULL)
+        {
+            start = ROUNDDOWN(start + PTSIZE, PTSIZE);
+            continue;
+        }
+
+        if (*ptep & PTE_V)
+        {
+            struct Page *page = pte2page(*ptep);
+            uint32_t perm = *ptep & (PTE_U | PTE_R | PTE_W | PTE_X);
+
+            if (share)
+            {
+                pte_t old_pte = *ptep;
+                uint32_t cow_perm = (*ptep & (PTE_U | PTE_R | PTE_X)) | PTE_COW;
+
+                // Both parent and child see the page as read-only COW.
+                *ptep = pte_create(page2ppn(page), cow_perm);
+                tlb_invalidate(from, start);
+
+                if (page_insert(to, page, start, cow_perm) != 0)
+                {
+                    // Restore the parent mapping if the child mapping fails.
+                    *ptep = old_pte;
+                    tlb_invalidate(from, start);
+                    goto failed;
+                }
+            }
+            else
+            {
+                struct Page *new_page = alloc_page();
+                if (new_page == NULL)
+                {
+                    goto failed;
+                }
+                memcpy(page2kva(new_page), page2kva(page), PGSIZE);
+                if (page_insert(to, new_page, start, perm) != 0)
+                {
+                    free_page(new_page);
+                    goto failed;
+                }
+            }
+        }
+        start += PGSIZE;
+    } while (start != 0 && start < end);
+
+    return 0;
+
+failed:
+    if (start > begin)
+    {
+        unmap_range(to, begin, start);
+    }
+    return -E_NO_MEM;
+}
+```
+
+`do_pgfault()` 的完整实现（`kern/mm/vmm.c`，包含默认关闭的 Dirty COW 受控漏洞分支）：
+
+```c
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
+--------------
+  vma related functions:
+   global functions
+     struct vma_struct * vma_create (uintptr_t vm_start, uintptr_t vm_end,...)
+     void insert_vma_struct(struct mm_struct *mm, struct vma_struct *vma)
+     struct vma_struct * find_vma(struct mm_struct *mm, uintptr_t addr)
+   local functions
+     inline void check_vma_overlap(struct vma_struct *prev, struct vma_struct *next)
+---------------
+   check correctness functions
+     void check_vmm(void);
+     void check_vma_struct(void);
+     void check_pgfault(void);
+*/
+
+static void check_vmm(void);
+static void check_vma_struct(void);
+
+// mm_create -  alloc a mm_struct & initialize it.
+struct mm_struct *
+mm_create(void)
+{
+    struct mm_struct *mm = kmalloc(sizeof(struct mm_struct));
+
+    if (mm != NULL)
+    {
+        list_init(&(mm->mmap_list));
+        mm->mmap_cache = NULL;
+        mm->pgdir = NULL;
+        mm->map_count = 0;
+
+        mm->sm_priv = NULL;
+
+        set_mm_count(mm, 0);
+        lock_init(&(mm->mm_lock));
+    }
+    return mm;
+}
+
+// vma_create - alloc a vma_struct & initialize it. (addr range: vm_start~vm_end)
+struct vma_struct *
+vma_create(uintptr_t vm_start, uintptr_t vm_end, uint32_t vm_flags)
+{
+    struct vma_struct *vma = kmalloc(sizeof(struct vma_struct));
+
+    if (vma != NULL)
+    {
+        vma->vm_start = vm_start;
+        vma->vm_end = vm_end;
+        vma->vm_flags = vm_flags;
+    }
+    return vma;
+}
+
+// find_vma - find a vma  (vma->vm_start <= addr <= vma_vm_end)
+struct vma_struct *
+find_vma(struct mm_struct *mm, uintptr_t addr)
+{
+    struct vma_struct *vma = NULL;
+    if (mm != NULL)
+    {
+        vma = mm->mmap_cache;
+        if (!(vma != NULL && vma->vm_start <= addr && vma->vm_end > addr))
+        {
+            bool found = 0;
+            list_entry_t *list = &(mm->mmap_list), *le = list;
+            while ((le = list_next(le)) != list)
+            {
+                vma = le2vma(le, list_link);
+                if (vma->vm_start <= addr && addr < vma->vm_end)
+                {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found)
+            {
+                vma = NULL;
+            }
+        }
+        if (vma != NULL)
+        {
+            mm->mmap_cache = vma;
+        }
+    }
+    return vma;
+}
+
+// check_vma_overlap - check if vma1 overlaps vma2 ?
+static inline void
+check_vma_overlap(struct vma_struct *prev, struct vma_struct *next)
+{
+    assert(prev->vm_start < prev->vm_end);
+    assert(prev->vm_end <= next->vm_start);
+    assert(next->vm_start < next->vm_end);
+}
+
+// insert_vma_struct -insert vma in mm's list link
+void insert_vma_struct(struct mm_struct *mm, struct vma_struct *vma)
+{
+    assert(vma->vm_start < vma->vm_end);
+    list_entry_t *list = &(mm->mmap_list);
+    list_entry_t *le_prev = list, *le_next;
+
+    list_entry_t *le = list;
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *mmap_prev = le2vma(le, list_link);
+        if (mmap_prev->vm_start > vma->vm_start)
+        {
+            break;
+        }
+        le_prev = le;
+    }
+
+    le_next = list_next(le_prev);
+
+    /* check overlap */
+    if (le_prev != list)
+    {
+        check_vma_overlap(le2vma(le_prev, list_link), vma);
+    }
+    if (le_next != list)
+    {
+        check_vma_overlap(vma, le2vma(le_next, list_link));
+    }
+
+    vma->vm_mm = mm;
+    list_add_after(le_prev, &(vma->list_link));
+
+    mm->map_count++;
+}
+
+// mm_destroy - free mm and mm internal fields
+void mm_destroy(struct mm_struct *mm)
+{
+    assert(mm_count(mm) == 0);
+
+    list_entry_t *list = &(mm->mmap_list), *le;
+    while ((le = list_next(list)) != list)
+    {
+        list_del(le);
+        kfree(le2vma(le, list_link)); // kfree vma
+    }
+    kfree(mm); // kfree mm
+    mm = NULL;
+}
+
+int mm_map(struct mm_struct *mm, uintptr_t addr, size_t len, uint32_t vm_flags,
+           struct vma_struct **vma_store)
+{
+    uintptr_t start = ROUNDDOWN(addr, PGSIZE), end = ROUNDUP(addr + len, PGSIZE);
+    if (!USER_ACCESS(start, end))
+    {
+        return -E_INVAL;
+    }
+
+    assert(mm != NULL);
+
+    int ret = -E_INVAL;
+
+    struct vma_struct *vma;
+    if ((vma = find_vma(mm, start)) != NULL && end > vma->vm_start)
+    {
+        goto out;
+    }
+    ret = -E_NO_MEM;
+
+    if ((vma = vma_create(start, end, vm_flags)) == NULL)
+    {
+        goto out;
+    }
+    insert_vma_struct(mm, vma);
+    if (vma_store != NULL)
+    {
+        *vma_store = vma;
+    }
+    ret = 0;
+
+out:
+    return ret;
+}
+
+//lab5 function3 2411822
+int
+dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL);
+
+    list_entry_t *list = &(from->mmap_list);
+    list_entry_t *le = list;
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        struct vma_struct *new_vma = vma_create(vma->vm_start,
+                                                vma->vm_end,
+                                                vma->vm_flags);
+        if (new_vma == NULL)
+        {
+            return -E_NO_MEM;
+        }
+        insert_vma_struct(to, new_vma);
+
+        if (copy_range(to->pgdir, from->pgdir, vma->vm_start,
+                       vma->vm_end, 1) != 0)
+        {
+            return -E_NO_MEM;
+        }
+    }
+    return 0;
+}
+
+//lab5 function3 2411822 COW page fault
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
+{
+    if (mm == NULL || error_code != CAUSE_STORE_PAGE_FAULT)
+    {
+        return -E_INVAL;
+    }
+
+    struct vma_struct *vma = find_vma(mm, addr);
+    if (vma == NULL || !(vma->vm_flags & VM_WRITE))
+    {
+        return -E_INVAL;
+    }
+
+    pte_t *ptep = get_pte(mm->pgdir, addr, 0);
+    if (ptep == NULL || !(*ptep & PTE_V) || !(*ptep & PTE_COW))
+    {
+        return -E_INVAL;
+    }
+
+    struct Page *old_page = pte2page(*ptep);
+
+#ifdef DIRTY_COW_VULNERABLE
+    /*
+     * Dirty-COW 安全模拟：这是故意保留的错误分支，仅在显式定义
+     * DIRTY_COW_VULNERABLE 时编译。它错误地把共享 COW 页直接改成可写，
+     * 而没有先复制，因而会让另一个进程观察到本进程的写入。
+     * 默认 make grade 不定义该宏，仍走下面的安全 COW 路径。
+     */
+    uint32_t vulnerable_perm = (*ptep & (PTE_U | PTE_R | PTE_X)) | PTE_W;
+    *ptep = pte_create(page2ppn(old_page), vulnerable_perm);
+    tlb_invalidate(mm->pgdir, ROUNDDOWN(addr, PGSIZE));
+    return 0;
+#endif
+
+    struct Page *new_page = alloc_page();
+    if (new_page == NULL)
+    {
+        return -E_NO_MEM;
+    }
+
+    memcpy(page2kva(new_page), page2kva(old_page), PGSIZE);
+    uint32_t perm = (*ptep & (PTE_U | PTE_R | PTE_X)) | PTE_W;
+    if (page_insert(mm->pgdir, new_page, ROUNDDOWN(addr, PGSIZE), perm) != 0)
+    {
+        free_page(new_page);
+        return -E_NO_MEM;
+    }
+    return 0;
+}
+```
+
+普通 COW 测试程序（`user/cowtest.c`）：
+
+```c
+#include <stdio.h>
+#include <ulib.h>
+
+int
+main(void)
+{
+    int pid;
+    int value = 0x1234;
+    int code = -1;
+
+    cprintf("cow parent initial value: 0x%x\n", value);
+    pid = fork();
+    if (pid < 0)
+    {
+        panic("cow fork failed: %d", pid);
+    }
+
+    if (pid == 0)
+    {
+        value = 0x5678;
+        cprintf("cow child value after write: 0x%x\n", value);
+        exit(0);
+    }
+
+    if (waitpid(pid, &code) != 0 || code != 0)
+    {
+        panic("cow child wait failed, code=%d", code);
+    }
+
+    cprintf("cow parent value after child write: 0x%x\n", value);
+    assert(value == 0x1234);
+    cprintf("cow pass.\n");
+    return 0;
+}
+```
+
+Dirty COW 安全模拟测试程序（`user/dirtycowtest.c`）：
+
+```c
+#include <ulib.h>
+#include <stdio.h>
+#include <syscall.h>
+
+static volatile uint32_t shared_value = 0x1234;
+
+int
+main(void) {
+    int pid = fork();
+
+    if (pid == 0) {
+        shared_value = 0x5678;
+        exit(0);
+    }
+
+    assert(pid > 0);
+    int code = 0;
+    assert(waitpid(pid, &code) == 0);
+
+    cprintf("dirtycow parent value after child write: 0x%x\n", shared_value);
+    if (shared_value == 0x1234) {
+        cprintf("dirtycow safe: parent keeps a private COW page.\n");
+        return 0;
+    }
+
+    cprintf("dirtycow vulnerable: child changed the shared page.\n");
+    return 1;
+}
+```
+
+#### 4.7.8 COW/Dirty COW 状态转换
 
 ```text
 S0  Private-Writable
@@ -824,6 +1242,24 @@ S2 Private-COW-Page      S3 Shared-Writable-Bug
                        Freed
 ```
 
+对应状态机定义：
+
+| 状态 | PTE/引用计数特征 | 含义 |
+|---|---|---|
+| `S0 Private-Writable` | `W=1, COW=0, ref=1` | 进程私有可写页 |
+| `S1 Shared-ReadOnly-COW` | `W=0, COW=1, ref>=2` | fork 后父子共享只读页 |
+| `S2 Private-COW-Page` | `W=1, COW=0, ref=1` | 正确写时复制后的私有页 |
+| `S3 Shared-Writable-Bug` | `W=1, COW=0, ref>=2` | Dirty COW 模拟中的错误共享可写页 |
+| `S4 Freed` | `ref=0` | 最后一个映射释放后的物理页 |
+
+| 当前状态 | 事件 | 条件 | 动作 | 下一状态 |
+|---|---|---|---|---|
+| `S0` | `fork` | `share=true` | 清 `W`、置 `COW`、增加映射 | `S1` |
+| `S1` | store page fault | 合法 VMA 且 PTE_COW | 分配、复制、替换 PTE | `S2` |
+| `S1` | store page fault | 受控漏洞宏开启 | 直接把共享页改为可写 | `S3`（错误） |
+| `S1/S2/S3` | `unmap` | `ref>1` | 删除当前 PTE、`ref--` | 原共享状态 |
+| `S1/S2/S3` | `unmap` | `ref==1` | 删除 PTE、释放物理页 | `S4` |
+
 安全实现中 `S1 -> S2` 必须先完成：
 
 ```text
@@ -840,7 +1276,7 @@ page_remove_pte(old page)
 旧共享页没有复制
 ```
 
-#### 4.7.8 修复原则与结论
+#### 4.7.9 修复原则与结论
 
 Dirty COW 的修复原则是：
 
@@ -852,6 +1288,28 @@ Dirty COW 的修复原则是：
 6. 多核环境下要使用锁/原子操作保证检查和替换的原子性。
 
 本实验用 `DIRTY_COW_VULNERABLE` 做受控反例，用默认安全路径和 `dirtycowtest` 做正向验证。两者结合满足 Challenge 对“错误模拟、解决方案、测试和状态转换”的要求。
+
+#### 4.7.10 Challenge 1 Spec 与 Prompt
+
+```text
+Pre-Condition:
+  普通 fork 的所有用户页都已建立 VMA 和 PTE；
+  父子进程可共享只读 COW 页；
+  DIRTY_COW_VULNERABLE 默认未定义。
+
+Post-Condition:
+  cowtest 父进程数据保持 0x1234；
+  dirtycowtest 安全构建保持 0x1234；
+  显式开启 DIRTY_COW_VULNERABLE 后，受控构建能观察到 0x5678；
+  默认 make grade 仍为 130/130。
+
+Failure:
+  共享页 refcount > 1 时直接置 PTE_W；
+  COW 写异常没有复制或 TLB 未刷新；
+  错误分支被默认编译进提交内核。
+```
+
+对应 Prompt：`P07`（普通 COW）、`P07-b`（Dirty COW 安全模拟），见 `report/prompt.md`。
 
 ### 4.8 Challenge 2：用户程序何时被预先加载
 
@@ -930,6 +1388,26 @@ current->tf->status.SPP = 0
 本题的准确回答是：
 
 > 用户程序在编译/链接阶段通过 `--format=binary` 被嵌入内核镜像，QEMU 加载内核时一起进入物理内存；运行时 `load_icode` 只把这段已在内核内存中的 ELF 内容复制到新建的用户地址空间，并不从文件系统读取。常规 OS 则会在 exec 时按路径通过 VFS/页缓存读取 ELF 并建立映射。这样简化是因为 Lab5 尚未实现文件系统，课程希望先完成用户态、系统调用和进程生命周期主线。
+
+#### 4.8.6 Challenge 2 Spec 与 Prompt
+
+```text
+Pre-Condition:
+  用户程序已编译为 obj/user/*.out；
+  Makefile 使用 --format=binary 将其链接进内核镜像。
+
+Post-Condition:
+  bin/kernel 中含 _binary_obj___user_*_out_start/size；
+  QEMU 加载镜像时用户程序随内核进入物理内存；
+  load_icode 运行时从内核内存复制 ELF，不访问文件系统。
+
+Failure:
+  把预加载误说成运行时从磁盘读取；
+  忽略 VFS/页缓存/动态链接与课程嵌入方式的差异；
+  忽略镜像变大、无法动态替换程序等代价。
+```
+
+对应 Prompt：`P07-c`，见 `report/prompt.md`。
 
 ---
 
@@ -1031,21 +1509,51 @@ Prompt 应明确数据结构和失败路径。例如 `copy_range` 必须说明�
 
 三者的共同经验是：单模块“编译通过”不等于语义正确，返回值约定、页表模式位和页表层级都必须靠整机 `make grade` 验证。
 
-### 6.3 本实验涉及的重要知识点
+### 6.3 本实验涉及的重要知识点及对应 OS 原理
 
-用户态/内核态切换、系统调用分发、ELF 装载、用户地址空间复制、进程退出与僵尸回收、`ecall`/`sret`、TLB 一致性、COW 状态转换、Dirty COW 的检查与替换原子性，以及编译期嵌入和运行时加载的区别。
+| 实验知识点 | 对应 OS 原理 | 含义与关系 | 本实验的简化/差异 |
+|---|---|---|---|
+| U/S Trap 与 `sstatus/sscratch/sret` | 特权级切换、中断上下文 | Trap 保存用户现场，内核处理后恢复并返回低特权级 | 只使用单核、固定 Trapframe，无完整硬件中断控制器抽象 |
+| 系统调用分发表 | 受保护的过程调用/系统调用 ABI | 用户通过 `ecall` 把请求交给内核，内核按编号分发 | 参数和寄存器约定固定，未实现完整 POSIX 系统调用集 |
+| ELF 装载与首次用户态执行 | 程序加载器、地址空间建立 | `load_icode` 建立 VMA、页表和用户栈，`sret` 到入口 | 用户程序预嵌入内核镜像，不经过文件系统 |
+| `fork/copy_mm/copy_range` | 进程复制、地址空间隔离 | 子进程复制 PCB、上下文和虚拟内存，父进程返回 pid、子进程返回 0 | 当前用 COW 取代完整物理页复制，尚未实现共享文件映射 |
+| COW 与写时复制写异常 | 虚拟内存、页错误处理 | 共享只读页在写异常时复制为私有页，保证进程隔离 | 只处理 COW store fault，没有完整按需分页和页替换 |
+| Dirty COW 的检查/替换竞争 | 内核并发、原子性和安全不变量 | COW 判断与 PTE 替换必须不可分割，否则可写穿共享页 | 单核下用受控宏模拟错误语义，不复制 Linux 的真实 SMP 竞争 |
+| 进程退出、僵尸与 wait | 进程生命周期、父子关系和资源回收 | 退出进程释放用户 mm，僵尸由父进程 wait 回收 PCB/内核栈 | 没有完整信号、作业控制和多线程线程组 |
+| 时钟中断与 `need_resched` | 抢占式调度、就绪队列 | 时钟中断设置重调度标志，`schedule` 选择下一个进程 | 当前只有简单 round-robin，无优先级和公平调度策略 |
+| TLB、`satp` 与 `sfence.vma` | 地址翻译和地址空间切换 | 切页表必须更新 `satp` 并刷新旧翻译 | QEMU 软件模拟，TLB 行为与真实硬件时序不完全相同 |
+| 串口并发输出 | 临界区、设备抽象和 I/O 原子性 | 多进程输出需要按行/按缓冲区串行化 | 当前用 `SYS_puts` 的 Trap 临界区，不是完整 VFS write 和 console lock |
 
 ### 6.4 本实验未覆盖的重要 OS 知识点
 
-真实多核调度、文件系统、设备驱动、完整信号处理、缺页性能优化和用户态调试器支持。
+真实多核调度、文件系统、设备驱动、完整信号处理、缺页性能优化、页替换、完整 VFS 文件语义和用户态调试器支持。
 
 ---
 
 ## 七、提交检查
 
+### 7.1 必做功能审计
+
+| 要求 | 代码位置 | 状态 |
+|---|---|---|
+| `exception_handler` / `syscall` / 全部 `sys_*` | `kern/trap/trap.c`、`kern/syscall/syscall.c` | 已实现 |
+| `alloc_proc`、`kernel_thread`、`do_fork`、`copy_thread` | `kern/process/proc.c` | 已实现 |
+| `copy_mm`、`dup_mmap`、`copy_range` | `proc.c`、`vmm.c`、`pmm.c` | 已实现 |
+| `init_main`、`user_main`、`kernel_execve` | `proc.c` | 已实现 |
+| `do_execve`、`load_icode` | `proc.c` | 已实现 |
+| `do_wait`、`do_exit`、`do_yield`、`do_kill` | `proc.c` | 已实现 |
+| U/S 双向 `RESTORE_ALL` | `kern/trap/trapentry.S` | 已实现 |
+| GDB 分支任务 | `report.md` 4.5、`images/08/09` | 已完成 |
+| Challenge 1 COW + Dirty COW | `pmm.c`、`vmm.c`、`user/cowtest.c`、`user/dirtycowtest.c` | 已实现 |
+| Challenge 2 预加载分析 | `report.md` 4.8 | 已完成 |
+
+### 7.2 提交清单
+
 - [x] 代码中的 `YOUR CODE` 已替换为学号
-- [ ] 所有实验要求函数已实现
-- [x] `make grade` 通过
-- [ ] `report/report.md` 完成
-- [ ] `report/prompt.md` 完成
-- [x] 测试截图已放入 `report/images/`
+- [x] 所有实验要求函数已实现并有对应验证
+- [x] `make grade` 通过（130/130）
+- [x] `report/report.md` 完成，包含 Spec、Prompt、Bug、知识点和 Challenge
+- [x] `report/prompt.md` 完成，包含 P01~P09 的迭代记录
+- [x] Challenge 1 的完整代码、测试、设计报告和状态转换已写入 4.7 节
+- [x] Challenge 2 的预加载分析已写入 4.8 节
+- [ ] Dirty COW 安全/漏洞两种运行的独立截图仍建议补充到 `report/images/`；当前报告已包含实际文本输出
