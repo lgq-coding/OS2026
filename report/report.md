@@ -455,7 +455,7 @@ forktest pass.
                  -> __trapret -> sret (回到 U)
 ```
 
-`make debug` 以 `-s -S` 启动 QEMU 并停在复位向量，`make gdb` 加载 `bin/kernel` 符号后连接 `localhost:1234`。断点优先下在内核函数（`kern/syscall/syscall.c:97`），避免与用户库同名 `syscall()` 冲突；用户态地址则先读 `sepc` 再据此下断。host GDB 跟踪 QEMU TCG 翻译属于延伸实验，本次以 guest GDB 的实测路径为准。
+`make debug` 以 `-s -S` 启动 QEMU 并停在复位向量，`make gdb` 加载 `bin/kernel` 符号后连接 `localhost:1234`。内核断点优先用于观察 `kern/syscall/syscall.c:syscall()` 的系统调用分发和 `sys_*` 内核语义；用户库断点用于观察 `ecall` 前的用户态参数和指令，需要额外加载 `obj/__user_hello.out`。两类断点用途不同，不能简单用同名 `break syscall` 代替。host GDB 跟踪 QEMU TCG 翻译属于延伸实验，本次以 guest GDB 的实测路径为准。
 
 #### 核心实现
 
