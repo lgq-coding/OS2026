@@ -84,8 +84,6 @@ void switch_to(struct context *from, struct context *to);
 // proc.h 未声明 kernel_execve（不修改冻结接口），在文件内补原型
 int kernel_execve(const char *name, unsigned char *binary, size_t size);
 
-//lab4 请补充你在lab4中的代码
-
 //lab5 function2 2411350 update alloc_proc
 
 // alloc_proc - alloc_proc() against the proc structure
