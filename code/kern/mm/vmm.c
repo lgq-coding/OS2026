@@ -252,6 +252,20 @@ int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
     }
 
     struct Page *old_page = pte2page(*ptep);
+
+#ifdef DIRTY_COW_VULNERABLE
+    /*
+     * Dirty-COW 安全模拟：这是故意保留的错误分支，仅在显式定义
+     * DIRTY_COW_VULNERABLE 时编译。它错误地把共享 COW 页直接改成可写，
+     * 而没有先复制，因而会让另一个进程观察到本进程的写入。
+     * 默认 make grade 不定义该宏，仍走下面的安全 COW 路径。
+     */
+    uint32_t vulnerable_perm = (*ptep & (PTE_U | PTE_R | PTE_X)) | PTE_W;
+    *ptep = pte_create(page2ppn(old_page), vulnerable_perm);
+    tlb_invalidate(mm->pgdir, ROUNDDOWN(addr, PGSIZE));
+    return 0;
+#endif
+
     struct Page *new_page = alloc_page();
     if (new_page == NULL)
     {

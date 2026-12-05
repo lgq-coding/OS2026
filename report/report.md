@@ -294,7 +294,7 @@ user_main (内核线程, S 态)
 
 `load_icode` 负责把 ELF 段变成真正的用户地址空间：每个 `PT_LOAD` 段先 `mm_map` 建 VMA（长度用 `p_memsz`，把 bss 一并圈进去），再逐页 `alloc_page + page_insert`，`filesz` 区间从 ELF 拷贝、`filesz~memsz` 区间保持清零；最后在 `USTACKTOP - USTACKSIZE` 建 256 页用户栈，并重置 trapframe。
 
-用户程序是如何被“预先加载”的（思考题）：Makefile 在链接内核时用 `--format=binary` 把 `obj/user/*.out` 直接当成目标文件塞进内核镜像，符号名形如 `_binary_obj___user_hello_out_start`。于是用户二进制在**编译期**就与内核同处一个镜像，QEMU 加载内核时它随内核一起进内存；`load_icode` 并不“读文件”，只是把这段已在内核镜像里的字节复制到新 `mm` 的物理页。常规 OS 则是在 exec 时按路径查文件系统、从磁盘/页缓存读 ELF 再映射。实验这样做的原因是：Lab5 之前还没有文件系统和块设备驱动，若要求 exec 读磁盘，第一个用户进程将无法启动；代价是所有用户程序体积都被计入内核镜像，且无法动态替换，属于实验环境的简化。
+用户程序在何时被预先加载、与常规 OS 的 exec/加载流程有什么区别，是 Lab5 的第二个 Challenge；完整分析见 4.8 节。
 
 #### 核心实现
 
@@ -303,7 +303,7 @@ user_main (内核线程, S 态)
 | `user_main` | `#ifdef TEST` 走 `KERNEL_EXECVE2`，否则 `KERNEL_EXECVE(hello)` | 宏展开后若 execve 失败必须 `panic`，不能 return，否则会掉回 `kernel_thread_entry` 再 `do_exit` |
 | `kernel_execve` | `do_execve(name, strlen(name), binary, size)`；成功后 `mv sp, tf; j __trapret` | 不能 `return 0`；`tf` 必须指向内核栈顶那个 `current->tf` |
 | `do_execve` | ①切回内核页表后释放旧 mm（`lsatp(boot_pgdir_pa)` → `set_mm_count=0` → `exit_mmap` → `put_pgdir` → `mm_destroy`）②`mm_create + setup_pgdir` ③`load_icode` ④`current->mm = new_mm`、`current->pgdir = PADDR(new_mm->pgdir)`、`lsatp + sfence.vma` 切到新页表、`set_proc_name` | `exit_mmap` 内有 `assert(mm_count == 0)`，必须先清零；PCB 存的是**物理**页目录地址，`mm->pgdir` 是内核虚拟地址，必须 `PADDR`；换页目录后 satp 不会自动更新，不 `lsatp` 就会用内核页表去跑用户地址 |
-| `load_icode` | 校验 `ELF_MAGIC`/`e_phoff`；逐 `PT_LOAD` 段 `mm_map` + 逐页装入；清 bss；建 256 页用户栈；重置 `tf` | `tf->status = (sstatus & ~SPP) | SPIE`：SPP=0 回 U 态，SPIE=1 返回后开中断，SIE 保持 0 |
+| `load_icode` | 校验 `ELF_MAGIC`/`e_phoff`；逐 `PT_LOAD` 段 `mm_map` + 逐页装入；清 bss；建 256 页用户栈；重置 `tf` | `tf->status = (sstatus & ~(SPP | SIE)) | SPIE`：SPP=0 回 U 态，SPIE=1 返回后开中断，SIE=0 保证 sret 前不被嵌套中断 |
 
 `load_icode` 的循环骨架（只列关键分支）：
 
@@ -634,22 +634,31 @@ forktest ... OK
 
 选做的 `cowtest` 另跑 `make build-cowtest && make qemu`，输出 `cow pass.`。
 
-### 4.7 Challenge：Copy-on-Write
+### 4.7 Challenge 1：Copy-on-Write 与 Dirty COW 安全模拟
 
 **负责人：**2411822-刘国全
 
-COW 是 Lab5 的选做大 Challenge。普通 `fork` 直接复制用户页；COW 则让父子进程先共享只读物理页，只有当某个进程尝试写入时才复制该页。
+#### 4.7.1 普通 COW 实现
+
+普通 `fork` 直接复制用户页；COW 则让父子进程先共享只读物理页，只有当某个进程尝试写入时才复制该页。
 
 实现要点：
 
 1. `PTE_COW` 使用 `PTE_SOFT` 中的软件位标记 COW 页面。
 2. `dup_mmap()` 调用 `copy_range(..., share=true)`，父子进程共享物理页。
-3. `copy_range()` 共享路径清除 `PTE_W`，并在父子 PTE 上设置 `PTE_COW`，同时增加页面引用计数。
+3. `copy_range()` 共享路径清除 `PTE_W`，并在父子 PTE 上设置 `PTE_COW`，同时通过 `page_insert()` 增加页面引用计数。
 4. `CAUSE_STORE_PAGE_FAULT` 进入 `do_pgfault()`。
 5. `do_pgfault()` 找到 COW PTE，分配新页、复制旧页内容、建立可写映射，并减少旧页引用计数。
 6. 只读页、非法地址和非 COW 页面不应被错误复制。
 
-测试程序 `user/cowtest.c`：
+普通 COW 的安全不变量是：
+
+```text
+只要 PTE 仍指向共享页，PTE 就不能同时具有 PTE_W 和 PTE_COW 的有效写权限。
+写共享页之前，必须先完成私有页复制和 PTE 替换。
+```
+
+测试程序 `user/cowtest.c` 的预期行为：
 
 ```text
 父进程初始值 0x1234
@@ -657,7 +666,7 @@ COW 是 Lab5 的选做大 Challenge。普通 `fork` 直接复制用户页；COW 
 父进程仍应看到 0x1234
 ```
 
-COW 已作为 fork 的默认实现跑通：`make build-cowtest && make qemu` 的实际输出为：
+实际输出：
 
 ```text
 cow parent initial value: 0x1234
@@ -665,6 +674,262 @@ cow child value after write: 0x5678
 cow parent value after child write: 0x1234
 cow pass.
 ```
+
+#### 4.7.2 Dirty COW 背景
+
+Dirty COW 是 Linux 的 CVE-2016-5195。其核心不是“复制时算错了一个数”，而是 COW 的权限/复制流程中存在竞争窗口：
+
+```text
+一个进程先把页面当作只读私有映射；
+另一个执行路径在 COW 尚未正确完成时获得对底层共享页的写权限；
+写入落到共享页而不是私有副本；
+私有映射的进程或原文件随后观察到本不应出现的修改。
+```
+
+经典 Linux 场景借助 `madvise(MADV_DONTNEED)` 与缺页/写保护路径的竞争，使只读文件映射最终被写穿。其安全本质是：
+
+```text
+检查“是否需要 COW”
+   与
+执行“复制并替换 PTE”
+   不是一个不可分割的操作。
+```
+
+#### 4.7.3 为什么 ucore Lab5 不能照搬 Linux 的复现方式
+
+Lab5 与 Linux Dirty COW 环境不同：
+
+- 没有文件映射和页缓存；
+- 没有 `madvise(MADV_DONTNEED)`；
+- 当前实验主要运行在单核 QEMU 上；
+- Trap 进入内核后 `SIE=0`，`do_pgfault()` 执行期间不会被同一个 CPU 上的定时器抢占；
+- 没有 Linux 那种 `get_user_pages` 与 COW 写保护的并发路径。
+
+因此不能在本实验里原样复刻 Linux 的内核竞争，但可以**安全地模拟它破坏的核心语义**：COW 处理函数错误地把共享页直接改成可写，而没有先复制。这样不会影响默认系统，却能用测试证明“共享页被写穿”这一后果。
+
+#### 4.7.4 受控漏洞模拟
+
+在 `do_pgfault()` 中增加一个默认关闭的编译分支：
+
+```c
+#ifdef DIRTY_COW_VULNERABLE
+    uint32_t vulnerable_perm =
+        (*ptep & (PTE_U | PTE_R | PTE_X)) | PTE_W;
+    *ptep = pte_create(page2ppn(old_page), vulnerable_perm);
+    tlb_invalidate(mm->pgdir, ROUNDDOWN(addr, PGSIZE));
+    return 0;
+#endif
+
+    /* 默认安全路径：先 alloc_page + memcpy，再 page_insert */
+```
+
+该错误分支故意违反 COW 不变量：
+
+```text
+共享页引用计数仍然大于 1
+但当前进程 PTE 被直接改成可写
+没有复制物理页
+```
+
+它不会在正常的 `make grade` 构建中出现，因为 `DIRTY_COW_VULNERABLE` 默认未定义。只有显式编译演示版本时才启用，因而属于**受控、可回退的安全模拟**，不是在提交的默认内核里留下可利用漏洞。
+
+#### 4.7.5 测试用例
+
+新增 `user/dirtycowtest.c`：
+
+```text
+父进程有一个全局变量 shared_value = 0x1234
+fork 后子进程写入 shared_value = 0x5678
+父进程 wait 后读取 shared_value
+```
+
+安全 COW 应该看到：
+
+```text
+dirtycow parent value after child write: 0x1234
+dirtycow safe: parent keeps a private COW page.
+```
+
+故意启用错误分支时应该看到：
+
+```text
+dirtycow parent value after child write: 0x5678
+dirtycow vulnerable: child changed the shared page.
+```
+
+第二组输出证明子进程的写操作穿透到了父进程的共享页，模拟了 Dirty COW 的后果。
+
+#### 4.7.6 运行方法与实测结果
+
+安全路径（默认）：
+
+```bash
+cd code
+make clean
+make build-dirtycowtest
+make qemu
+```
+
+实测输出：
+
+```text
+dirtycow parent value after child write: 0x1234
+dirtycow safe: parent keeps a private COW page.
+```
+
+受控漏洞路径：
+
+```bash
+cd code
+make clean
+make build-dirtycowtest DEFS+=-DDIRTY_COW_VULNERABLE
+make qemu
+```
+
+实测输出：
+
+```text
+dirtycow parent value after child write: 0x5678
+dirtycow vulnerable: child changed the shared page.
+```
+
+#### 4.7.7 COW/Dirty COW 状态转换
+
+```text
+S0  Private-Writable
+    PTE: V=1, W=1, COW=0
+    refcount=1
+
+        fork / copy_range(share=true)
+                  |
+                  v
+S1  Shared-ReadOnly-COW
+    PTE: V=1, W=0, COW=1
+    refcount>=2
+
+        store page fault
+           /            \
+          /              \
+  安全路径             错误模拟路径
+   /                      \
+  v                        v
+S2 Private-COW-Page      S3 Shared-Writable-Bug
+   V=1,W=1,COW=0            V=1,W=1,COW=0
+   新页 ref=1               旧共享页 ref>=2
+   父进程数据不变            父进程数据被修改
+
+        unmap / refcount-- / refcount=0
+                         |
+                         v
+                       Freed
+```
+
+安全实现中 `S1 -> S2` 必须先完成：
+
+```text
+alloc new page
+copy old page
+page_insert(new page, W=1, COW=0)
+page_remove_pte(old page)
+```
+
+错误模拟则是错误的：
+
+```text
+直接修改当前 PTE，令 W=1
+旧共享页没有复制
+```
+
+#### 4.7.8 修复原则与结论
+
+Dirty COW 的修复原则是：
+
+1. COW 判断和 PTE 权限修改必须在同一受保护临界区；
+2. 在共享页仍被多个进程引用时，永不直接设置可写；
+3. 必须先分配并复制新页，再替换 PTE；
+4. 替换后减少旧页引用计数并刷新 TLB；
+5. 失败时保留原只读 COW 映射，不能留下半更新状态；
+6. 多核环境下要使用锁/原子操作保证检查和替换的原子性。
+
+本实验用 `DIRTY_COW_VULNERABLE` 做受控反例，用默认安全路径和 `dirtycowtest` 做正向验证。两者结合满足 Challenge 对“错误模拟、解决方案、测试和状态转换”的要求。
+
+### 4.8 Challenge 2：用户程序何时被预先加载
+
+**负责人：**2411822-刘国全
+
+#### 4.8.1 加载发生在编译/链接阶段
+
+Lab5 的用户程序不是运行时从磁盘读出的，而是在**编译和链接内核镜像时**被嵌入内核。
+
+Makefile 使用：
+
+```text
+--format=binary
+```
+
+把 `obj/user/*.out` 当作二进制目标文件链接进 `bin/kernel`。链接器为每个用户 ELF 生成符号：
+
+```text
+_binary_obj___user_hello_out_start
+_binary_obj___user_hello_out_size
+```
+
+因此：
+
+```text
+编译用户程序
+  -> 生成 obj/user/hello.out
+  -> 作为二进制段链接进 bin/kernel
+  -> objcopy 得到 bin/ucore.img
+  -> QEMU 加载 bin/ucore.img 时用户程序随内核镜像一起进入物理内存
+```
+
+#### 4.8.2 运行时到底做了什么
+
+`load_icode()` 运行时并不访问文件系统，也不从磁盘读取 ELF。它接收的 `binary` 已经是内核镜像中的一段内存：
+
+```text
+binary -> elfhdr
+       -> program headers
+       -> PT_LOAD 段
+       -> alloc_page + memcpy + page_insert
+```
+
+然后构造：
+
+```text
+current->mm       新用户地址空间
+current->pgdir    新页表
+current->tf->epc  ELF e_entry
+current->tf->gpr.sp = USTACKTOP
+current->tf->status.SPP = 0
+```
+
+最后由 `kernel_execve -> __trapret -> sret` 进入用户程序入口。
+
+#### 4.8.3 与常规操作系统加载的区别
+
+| 项目 | 常规 OS 的 exec | ucore Lab5 |
+|---|---|---|
+| 程序来源 | 文件系统路径 | 内核镜像内的二进制段 |
+| ELF 读取 | VFS/页缓存/磁盘 | 直接访问内核镜像内存 |
+| 地址空间建立 | loader 按 ELF 段映射文件页 | `load_icode` 分配物理页并复制 |
+| 动态链接 | 用户态动态加载器参与 | 无 |
+| 程序替换 | 可以从磁盘换另一个 ELF | 只能从预嵌入集合中选择 |
+| 主要目的 | 完整进程执行环境 | 先验证用户态/系统调用/Trap 链路 |
+
+#### 4.8.4 实验这样设计的原因
+
+1. Lab5 之前还没有文件系统、块设备驱动和 VFS。
+2. 若 `exec` 必须按路径读磁盘，第一个用户进程就无法启动。
+3. 嵌入内核镜像可以让加载过程只依赖内存和页表，便于聚焦系统调用、Trap 和进程生命周期。
+4. 代价是所有用户程序都进入内核镜像，镜像变大，不能动态替换程序，也不支持真正的文件执行语义。
+
+#### 4.8.5 结论
+
+本题的准确回答是：
+
+> 用户程序在编译/链接阶段通过 `--format=binary` 被嵌入内核镜像，QEMU 加载内核时一起进入物理内存；运行时 `load_icode` 只把这段已在内核内存中的 ELF 内容复制到新建的用户地址空间，并不从文件系统读取。常规 OS 则会在 exec 时按路径通过 VFS/页缓存读取 ELF 并建立映射。这样简化是因为 Lab5 尚未实现文件系统，课程希望先完成用户态、系统调用和进程生命周期主线。
 
 ---
 
@@ -715,6 +980,8 @@ Total Score: 130/130
 | `spin` | `do_kill` 与时钟抢占 | OK |
 | `forktest` | 并发 `do_fork`、等待回收与整行串口输出 | OK |
 | `cowtest`（选做） | COW 写时复制 | `cow pass.` |
+| `dirtycowtest`（选做，安全） | COW 私有页隔离 | 父进程保持 `0x1234` |
+| `dirtycowtest`（选做，受控漏洞） | 模拟共享页被写穿 | 父进程观察到 `0x5678` |
 
 ### 5.3 测试截图
 
@@ -735,6 +1002,10 @@ COW Challenge 运行结果：
 ![cowtest 运行](images/06_cowtest_1.png)
 
 ![cowtest cow pass](images/07_cowtest_2.png)
+
+`dirtycowtest` 的文本实测结果已写入 4.7 节：安全构建输出
+`dirtycow safe`，显式定义 `DIRTY_COW_VULNERABLE` 的受控构建输出
+`dirtycow vulnerable`。
 
 GDB 调试截图见 4.5 节（`images/08_gdb_ecall.png`、`images/09_gdb_sret.png`）。
 
@@ -762,11 +1033,11 @@ Prompt 应明确数据结构和失败路径。例如 `copy_range` 必须说明�
 
 ### 6.3 本实验涉及的重要知识点
 
-用户态/内核态切换、系统调用分发、ELF 装载、用户地址空间复制、进程退出与僵尸回收、`ecall`/`sret` 和 TLB 一致性。
+用户态/内核态切换、系统调用分发、ELF 装载、用户地址空间复制、进程退出与僵尸回收、`ecall`/`sret`、TLB 一致性、COW 状态转换、Dirty COW 的检查与替换原子性，以及编译期嵌入和运行时加载的区别。
 
 ### 6.4 本实验未覆盖的重要 OS 知识点
 
-COW 的完整写时复制状态机、真实多核调度、文件系统、设备驱动、完整信号处理、缺页性能优化和用户态调试器支持。
+真实多核调度、文件系统、设备驱动、完整信号处理、缺页性能优化和用户态调试器支持。
 
 ---
 

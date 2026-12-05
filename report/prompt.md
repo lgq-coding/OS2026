@@ -14,7 +14,9 @@
 | P04 | 刘国全 | 用户进程复制与地址空间复制 | 合并后 fork 类测试通过 |
 | P05 | **刘爽** | 进程退出 / 等待 / 让出 / 终止 | 合并后 `exit`/`spin`/`forktest` 通过 |
 | P06 | 王乐妍 | U/S Trap 返回与 GDB 调试 | 实测 ecall/sret，截图见报告 4.5 |
-| P07 | 刘国全 | COW Challenge（选做） | `cowtest` 输出 `cow pass.` |
+| P07 | 刘国全 | Challenge 1：普通 COW | `cowtest` 输出 `cow pass.` |
+| P07-b | 刘国全 | Challenge 1：Dirty COW 安全模拟与分析 | 安全路径父进程值不变，漏洞路径成功复现共享页被修改 |
+| P07-c | 刘国全 | Challenge 2：用户程序预加载分析 | 完成编译期嵌入与运行时 `load_icode` 对比说明 |
 | P08 | 全员 | 报告、截图与最终验证 | `make grade` 130/130，截图已收齐 |
 | P09 | 刘国全 | 评分输出的时序稳定性修复 | 完整评分稳定通过，`forktest` 连续 20 次通过 |
 
@@ -524,7 +526,7 @@ Failure：
 
 ---
 
-## P07：COW Challenge
+## P07：Challenge 1 普通 COW
 
 **负责人：**2411822-刘国全
 
@@ -577,6 +579,110 @@ cow child value after write: 0x5678
 cow parent value after child write: 0x1234
 cow pass.
 ```
+
+---
+
+## P07-b：Dirty COW 安全模拟与分析
+
+**负责人：**2411822-刘国全
+
+**使用目的：**在不把真实漏洞留在默认内核中的前提下，模拟 Dirty COW 的核心错误语义：共享 COW 页尚未复制就被改成可写，导致另一个进程观察到被修改的数据。
+
+### Prompt
+
+```text
+[PROMPT]
+参考 Dirty COW（CVE-2016-5195）的 COW 竞争问题，在 Lab5 的 ucore COW 实现中
+做一个受控的安全模拟。先说明 Linux Dirty COW 的根因、Lab5 为什么不能原样
+复现文件映射竞争，再实现一个仅在显式编译宏开启时生效的错误 do_pgfault 分支：
+直接把共享 COW 页改可写而不复制。新增用户测试验证安全分支父进程值不变，
+错误分支子进程写入会污染父进程共享页。必须保证默认 make grade 不受影响，
+并给出状态转换、修复原则和运行方法。
+
+[RELY]
+- kern/mm/vmm.c 的 do_pgfault()
+- PTE_W、PTE_COW、page_insert()、tlb_invalidate()
+- user/cowtest.c、新用户测试 dirtycowtest.c
+- DIRTY_COW_VULNERABLE 编译宏
+- COW 引用计数和父子进程地址空间
+
+[GUARANTEE]
+- 默认构建保持安全 COW
+- 显式构建可复现错误语义
+- 测试能区分 0x1234 与 0x5678
+- 报告包含 Dirty COW 背景、状态机和修复原则
+
+[SPECIFICATION]
+Pre-Condition：
+  父进程/子进程通过 COW 共享只读页；
+  只有显式定义 DIRTY_COW_VULNERABLE 时才进入错误分支。
+
+Post-Condition：
+  安全路径：分配新页、复制、替换 PTE，父进程保持 0x1234；
+  错误路径：直接把共享页改成可写，父进程看到 0x5678；
+  make grade 默认构建仍为 130/130。
+
+Failure：
+  不能把漏洞分支作为默认行为；
+  不能在共享页 refcount > 1 时直接设置 PTE_W；
+  不能只修改 PTE 而不刷新 TLB。
+```
+
+### 结果
+
+新增 `user/dirtycowtest.c` 和受控宏分支。安全构建输出
+`dirtycow parent value after child write: 0x1234`；定义
+`DIRTY_COW_VULNERABLE` 后输出 `0x5678`，证明共享页被写穿。默认完成实验报告中的 COW 状态转换和 Dirty COW 根因分析。
+
+---
+
+## P07-c：Challenge 2 用户程序预加载
+
+**负责人：**2411822-刘国全
+
+**使用目的：**回答用户程序何时进入内存，以及它与常规操作系统 exec 加载方式的区别。
+
+### Prompt
+
+```text
+[PROMPT]
+结合 Lab5 Makefile 的 --format=binary、_binary_obj___user_*_out_start/size
+符号和 load_icode() 实现，说明用户程序在编译、链接、QEMU 启动和 exec 各阶段
+分别发生了什么；对比常规 OS 通过 VFS/页缓存/文件系统加载 ELF 的流程，并解释
+课程为什么采用预嵌入内核镜像的简化方案及其代价。
+
+[RELY]
+- Makefile 中 USER_BINS、--format=binary、kernel 链接规则
+- _binary_obj___user_*_out_start/_size
+- do_execve()、load_icode()、ELF program header
+- QEMU 加载 bin/ucore.img
+
+[GUARANTEE]
+- 明确预加载发生在编译/链接阶段
+- 明确运行时 load_icode 不读文件
+- 对比常规 OS 并说明原因和代价
+
+[SPECIFICATION]
+Pre-Condition：
+  用户程序已编译为 obj/user/*.out；
+  内核镜像尚未包含用户 ELF。
+
+Post-Condition：
+  bin/kernel 和 bin/ucore.img 包含用户程序二进制段及符号；
+  QEMU 加载镜像时用户程序进入内存；
+  exec 时 load_icode 从内核内存复制 ELF 到新 mm。
+
+Failure：
+  不能说 load_icode 在运行时从磁盘读取文件；
+  不能把内核嵌入方式描述成完整文件系统 exec。
+```
+
+### 结果
+
+报告 4.8 节已按编译期嵌入、QEMU 加载、运行时 `load_icode`、常规 OS
+对比、设计原因和代价完整回答。
+
+---
 
 ---
 
