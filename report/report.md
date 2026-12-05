@@ -777,6 +777,8 @@ dirtycow parent value after child write: 0x1234
 dirtycow safe: parent keeps a private COW page.
 ```
 
+![Dirty COW 安全运行](images/10_dirtycow_safe.png)
+
 受控漏洞路径：
 
 ```bash
@@ -792,6 +794,8 @@ make qemu
 dirtycow parent value after child write: 0x5678
 dirtycow vulnerable: child changed the shared page.
 ```
+
+![Dirty COW 受控漏洞运行](images/11_dirtycow_vulnerable.png)
 
 #### 4.7.7 实现与测试代码（完整）
 
@@ -1485,6 +1489,12 @@ COW Challenge 运行结果：
 `dirtycow safe`，显式定义 `DIRTY_COW_VULNERABLE` 的受控构建输出
 `dirtycow vulnerable`。
 
+Dirty COW 安全运行与受控漏洞运行：
+
+![Dirty COW 安全运行](images/10_dirtycow_safe.png)
+
+![Dirty COW 受控漏洞运行](images/11_dirtycow_vulnerable.png)
+
 GDB 调试截图见 4.5 节（`images/08_gdb_ecall.png`、`images/09_gdb_sret.png`）。
 
 ---
@@ -1556,4 +1566,4 @@ Prompt 应明确数据结构和失败路径。例如 `copy_range` 必须说明�
 - [x] `report/prompt.md` 完成，包含 P01~P09 的迭代记录
 - [x] Challenge 1 的完整代码、测试、设计报告和状态转换已写入 4.7 节
 - [x] Challenge 2 的预加载分析已写入 4.8 节
-- [ ] Dirty COW 安全/漏洞两种运行的独立截图仍建议补充到 `report/images/`；当前报告已包含实际文本输出
+- [x] Dirty COW 安全/漏洞两种运行截图已放入 `report/images/`
