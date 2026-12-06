@@ -491,11 +491,10 @@ sstatus  0x...6020       # SPP=0，说明 trap 来自 U 态
 Breakpoint 2, 0x00000000008000a6 in ?? ()
 
 pc        0x8000a6        # 用户地址
-sstatus   0x...6022       # SPP=0、SIE=1（sret 之后开中断）
 => 0x8000a6:  sd a0,28(sp)   # ecall 之后的第一条用户指令
 ```
 
-`scause=0x8` 与 `sepc -> ecall` 证明系统调用由 U 态发起；随后 `sepc+4` 落在用户地址，说明 `__trapret + sret` 正确恢复了用户寄存器和用户栈。
+`scause=0x8` 与 `sepc -> ecall` 证明系统调用由 U 态发起；随后 `sepc+4` 落在用户地址，说明 `__trapret + sret` 正确恢复了用户调用现场。部分 GDB/QEMU 组合在 U 态查询 `sstatus` 会返回 `E14`，此时以 PC 回到用户地址和内核断点处保存的 `sstatus` 为证据。
 
 #### Spec
 
