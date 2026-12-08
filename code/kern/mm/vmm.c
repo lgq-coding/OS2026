@@ -202,7 +202,85 @@ out:
     return ret;
 }
 
-//lab5  请补充你在lab5中的代码
+//lab5 function3 2411822
+int
+dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL);
+
+    list_entry_t *list = &(from->mmap_list);
+    list_entry_t *le = list;
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        struct vma_struct *new_vma = vma_create(vma->vm_start,
+                                                vma->vm_end,
+                                                vma->vm_flags);
+        if (new_vma == NULL)
+        {
+            return -E_NO_MEM;
+        }
+        insert_vma_struct(to, new_vma);
+
+        if (copy_range(to->pgdir, from->pgdir, vma->vm_start,
+                       vma->vm_end, 1) != 0)
+        {
+            return -E_NO_MEM;
+        }
+    }
+    return 0;
+}
+
+//lab5 function3 2411822 COW page fault
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
+{
+    if (mm == NULL || error_code != CAUSE_STORE_PAGE_FAULT)
+    {
+        return -E_INVAL;
+    }
+
+    struct vma_struct *vma = find_vma(mm, addr);
+    if (vma == NULL || !(vma->vm_flags & VM_WRITE))
+    {
+        return -E_INVAL;
+    }
+
+    pte_t *ptep = get_pte(mm->pgdir, addr, 0);
+    if (ptep == NULL || !(*ptep & PTE_V) || !(*ptep & PTE_COW))
+    {
+        return -E_INVAL;
+    }
+
+    struct Page *old_page = pte2page(*ptep);
+
+#ifdef DIRTY_COW_VULNERABLE
+    /*
+     * Dirty-COW 安全模拟：这是故意保留的错误分支，仅在显式定义
+     * DIRTY_COW_VULNERABLE 时编译。它错误地把共享 COW 页直接改成可写，
+     * 而没有先复制，因而会让另一个进程观察到本进程的写入。
+     * 默认 make grade 不定义该宏，仍走下面的安全 COW 路径。
+     */
+    uint32_t vulnerable_perm = (*ptep & (PTE_U | PTE_R | PTE_X)) | PTE_W;
+    *ptep = pte_create(page2ppn(old_page), vulnerable_perm);
+    tlb_invalidate(mm->pgdir, ROUNDDOWN(addr, PGSIZE));
+    return 0;
+#endif
+
+    struct Page *new_page = alloc_page();
+    if (new_page == NULL)
+    {
+        return -E_NO_MEM;
+    }
+
+    memcpy(page2kva(new_page), page2kva(old_page), PGSIZE);
+    uint32_t perm = (*ptep & (PTE_U | PTE_R | PTE_X)) | PTE_W;
+    if (page_insert(mm->pgdir, new_page, ROUNDDOWN(addr, PGSIZE), perm) != 0)
+    {
+        free_page(new_page);
+        return -E_NO_MEM;
+    }
+    return 0;
+}
 
 void exit_mmap(struct mm_struct *mm)
 {
