@@ -84,4 +84,40 @@ void wakeup_proc(struct proc_struct *proc)
     local_intr_restore(intr_flag);
 }
 
-//lab4 请补充你在lab4中的代码
+// schedule - select the next runnable process through the current scheduling class.
+void
+schedule(void)
+{
+    bool intr_flag;
+    struct proc_struct *next = NULL;
+
+    local_intr_save(intr_flag);
+    {
+        current->need_resched = 0;
+
+        // A runnable current process must re-enter the run queue before the
+        // scheduling class chooses the next process.  This also handles
+        // do_yield() and timer-driven preemption.
+        if (current->state == PROC_RUNNABLE)
+        {
+            sched_class_enqueue(current);
+        }
+
+        next = sched_class_pick_next();
+        if (next != NULL)
+        {
+            sched_class_dequeue(next);
+        }
+        else
+        {
+            // The idle process is not kept in the normal run queue.
+            next = idleproc;
+        }
+
+        if (next != current)
+        {
+            proc_run(next);
+        }
+    }
+    local_intr_restore(intr_flag);
+}
