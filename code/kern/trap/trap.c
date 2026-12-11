@@ -8,6 +8,7 @@
 #include <assert.h>
 #include <console.h>
 #include <vmm.h>
+#include <proc.h>
 #include <kdebug.h>
 #include <unistd.h>
 #include <syscall.h>
@@ -15,7 +16,6 @@
 #include <sched.h>
 #include <sync.h>
 #include <sbi.h>
-#include <proc.h>
 
 #define TICK_NUM 100
 
@@ -50,6 +50,7 @@ bool trap_in_kernel(struct trapframe *tf)
 void print_trapframe(struct trapframe *tf)
 {
     cprintf("trapframe at %p\n", tf);
+    // cprintf("trapframe at 0x%x\n", tf);
     print_regs(&tf->gpr);
     cprintf("  status   0x%08x\n", tf->status);
     cprintf("  epc      0x%08x\n", tf->epc);
@@ -95,13 +96,96 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab6 function1-2 YOUR CODE update interrupt_handler
+//lab3 function2 2411350
+/* ---------------------------------------------------------------
+ * Liu Shuang (2411350): interrupt_handler()
+ * Only interrupts are handled here.
+ * --------------------------------------------------------------- */
 
-void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
+/* interrupt_handler - dispatch every supervisor interrupt by tf->cause.
+ *
+ * RISC-V scause: bit63 == 1 means an interrupt (asynchronous), the low
+ * bits hold the interrupt code.  The test harness calls us directly
+ * with a synthetic tf (e.g. cause = 15), so we always mask off bit63
+ * instead of relying on it being set. */
+void
+interrupt_handler(struct trapframe *tf) {
+    uintptr_t cause_code = tf->cause & (((uintptr_t)1 << 63) - 1);
 
+    switch (cause_code) {
+    case IRQ_S_TIMER: {
+        /* 1) one supervisor timer tick */
+        ticks++;
 
-//lab5 请补充你在lab5中的代码
+        /* 2) print a statistics line every TICK_NUM ticks */
+        if (ticks % TICK_NUM == 0) {
+            print_ticks();
+        }
 
+        /* 3) re-arm the next timer event, otherwise only one interrupt
+         *    ever arrives */
+        clock_set_next_event();
+
+        /* 4) let the active scheduling class consume this tick.  The
+         * selected class updates time_slice and sets need_resched when a
+         * new scheduling decision is required. */
+        if (current != NULL) {
+            sched_class_proc_tick(current);
+        }
+
+        break;
+    }
+
+    case IRQ_S_SOFT:
+        cprintf("Supervisor software interrupt\n");
+        break;
+
+    default:
+        cprintf("Unknown interrupt: cause %d\n", (int)cause_code);
+        print_trapframe(tf);
+        break;
+    }
+}
+
+//lab5 function1 2411822
+void
+exception_handler(struct trapframe *tf)
+{
+    switch (tf->cause)
+    {
+    case CAUSE_USER_ECALL:
+        tf->epc += 4;
+        syscall();
+        break;
+
+    case CAUSE_FETCH_PAGE_FAULT:
+    case CAUSE_LOAD_PAGE_FAULT:
+    case CAUSE_STORE_PAGE_FAULT:
+        /*
+         * Store faults may be COW faults and must go through do_pgfault().
+         * Load/fetch faults in this experiment are invalid user accesses:
+         * terminate the user process instead of returning to the same
+         * faulting instruction forever.  A valid demand-paging VMA is not
+         * present in Lab5, so do_pgfault() returns -E_INVAL for these cases.
+         */
+        if (current != NULL && current->mm != NULL &&
+            do_pgfault(current->mm, tf->cause, tf->tval) == 0)
+        {
+            break;
+        }
+        if (current != NULL && !trap_in_kernel(tf))
+        {
+            current->flags |= PF_EXITING;
+            do_exit(-E_KILLED);
+        }
+        print_trapframe(tf);
+        break;
+
+    default:
+        print_trapframe(tf);
+        break;
+    }
+}
 
 static inline void trap_dispatch(struct trapframe *tf)
 {
