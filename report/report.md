@@ -6,7 +6,7 @@
 |------|------|
 | **实验名称** | Lab6：进程调度 |
 | **小组成员** | 2411822-刘国全、2411350-刘爽、2413423-王乐妍 |
-| **完成日期** | 待定 |
+| **完成日期** | 2026 年 12 月 14 日 |
 
 ### 小组分工
 
@@ -48,7 +48,7 @@
 | 成员 | AI 编程工具 | 底层模型 | 配置 |
 |------|------------|---------|------|
 | 刘国全 | 待填写 | 待填写 | 待填写 |
-| 刘爽 | 待填写 | 待填写 | 待填写 |
+| 刘爽 | 豆包（Doubao）桌面版 | 云端大模型 | 长上下文对话，用于代码审阅、迁移比对与报告整理 |
 | 王乐妍 | Claude Code | DeepSeek Flash | 推理强度 high |
 
 ---
@@ -326,32 +326,142 @@ Failure: 若不变式被破坏（如外部直接篡改 stride 且超过窗口）
 
 #### 功能说明
 
-待填写。（`proc.c` 完整迁移、`alloc_proc` Lab6 调度字段、`lab6_set_priority` 与系统调用链）
+Lab6 骨架中的 `kern/process/proc.c` 只保留了 `set_proc_name`、`set_links`、`get_pid`、`find_proc`、`setup_kstack`、`setup_pgdir` 等辅助函数（约 300 行），进程生命周期的主干被整体清空。本模块完成三件事：
+
+1. **进程生命周期回填**：把 Lab5 中已验证的 18 个函数迁回 Lab6 骨架——`alloc_proc`、`kernel_thread`、`do_fork`、`copy_mm`、`copy_thread`、`proc_init`、`init_main`、`user_main`、`kernel_execve`、`do_execve`、`load_icode`、`do_wait`、`do_exit`、`do_yield`、`do_kill`、`cpu_idle`、`proc_run`、`lab6_set_priority`。
+2. **PCB 调度字段补齐**：在 `alloc_proc()` 的 `//lab6 function1-1` 标记处补 6 个调度相关字段，使 PCB 一诞生就处于"可被调度类接纳"的确定状态，同时保留 Lab5 的 `exit_code` / `wait_state` / `cptr` / `yptr` / `optr`。
+3. **优先级链路打通**：`lab6_set_priority()` → `SYS_lab6_set_priority`（编号 255）→ 用户库，把 `lab6_priority` 从用户态写入内核 PCB，使 Stride 的权重真正生效。
+
+迁移后 `proc.c` 为 1002 行，`YOUR CODE` 全部替换为学号 `2411350`；`syscall.c` 为 130 行，系统调用表 11 项（含 255）。
+
+优先级之所以必须打通到 PCB，是因为 Stride 的核心公式是 `pass = BIG_STRIDE / lab6_priority`：优先级越大，进程每次被调度后 `lab6_stride` 增长越慢，在斜堆中越容易保持为最小元，被 `pick_next` 选中的次数就越多，最终 CPU 时间占比与优先级成正比。
 
 #### 核心实现
 
-待填写。
+**（1）`alloc_proc()`：三类字段一次落地**
+
+```c
+proc->state = PROC_UNINIT;                       // 基础字段
+proc->pid = -1;  proc->kstack = 0;  proc->need_resched = 0;
+proc->parent = NULL;  proc->mm = NULL;  proc->pgdir = boot_pgdir_pa;
+memset(&(proc->context), 0, sizeof(struct context));
+proc->tf = NULL;  proc->flags = 0;
+memset(proc->name, 0, PROC_NAME_LEN + 1);
+list_init(&(proc->list_link));  list_init(&(proc->hash_link));
+
+proc->exit_code = 0;                             // Lab5 进程树字段（不可删）
+proc->wait_state = 0;  proc->cptr = proc->optr = proc->yptr = NULL;
+
+proc->rq = NULL;                                 // Lab6 调度字段
+list_init(&(proc->run_link));
+proc->time_slice = 0;
+skew_heap_init(&(proc->lab6_run_pool));
+proc->lab6_stride = 0;
+proc->lab6_priority = 1;
+```
+
+五个刻意的设计点：
+
+1. `state` 必须是 `PROC_UNINIT` 而非 `PROC_RUNNABLE`。`PROC_UNINIT` 表示"PCB 已分配但还不能被调度"，待 `copy_thread` 完成后由 `wakeup_proc` 改成 `PROC_RUNNABLE` 并入队；若此处写成 `RUNNABLE`，`wakeup_proc` 会命中"wakeup runnable process"告警分支，该进程永远不进运行队列。
+2. `rq = NULL` 与 `list_init(&run_link)` 必须成对出现。前者是"挂在哪个队列"的反向指针，后者是链表节点本身；只初始化其一，RR 出队时会对未初始化节点做 `list_del`，把内核链表写成垃圾值。
+3. `lab6_run_pool` 必须 `skew_heap_init`（`parent = left = right = NULL`）。斜堆的插入/删除全靠这三个指针，未初始化时 `skew_heap_merge` 会沿野指针递归。
+4. `lab6_priority` 缺省必须为 `1`。`BIG_STRIDE / 0` 在 RISC-V 上不陷入，会得到极大 pass，使该进程永久占据 CPU。
+5. `alloc_proc` **不**把进程入队。造 PCB 与入队是两件事，入队集中在 `wakeup_proc`（关中断下改状态 + `sched_class_enqueue`），因此 `idleproc`、内核线程与 fork 中间态都不会误入队列。
+
+**（2）生命周期主干：两条 fork 路径与三级回滚**
+
+`copy_mm()` 严格区分两条路径：`CLONE_VM` 只做 `mm_count_inc` 并共享 `mm`/页表；普通 fork 走 `mm_create → setup_pgdir → dup_mmap`，其中 `dup_mmap` 通过 `copy_range(..., share=1)` 建立写时复制映射，由页错误路径完成真正的复制。混用的后果是 `CLONE_VM` 也去复制页表，导致 `exit_mmap` 时引用计数与页表相互打架。
+
+`do_fork()` 的失败回滚分三级，任一级失败都不泄漏资源：
+
+```c
+if (setup_kstack(proc) != 0) goto bad_fork_cleanup_proc;          // 回收 PCB
+if (copy_mm(clone_flags, proc) != 0) goto bad_fork_cleanup_kstack; // 回收内核栈
+...
+bad_fork_cleanup_kstack: put_kstack(proc);
+bad_fork_cleanup_proc:   kfree(proc);  goto fork_out;
+```
+
+`wakeup_proc(proc)` 放在最后而非 `alloc_proc` 内，既保证"只有完整可运行的子进程才入队"，也让 Lab6 的"入队集中在 wakeup"约定成立。`context`（14 个 callee-saved 寄存器）描述内核续跑点，`trapframe`（36 槽完整现场）描述用户态被打断的瞬间；首次运行的内核线程没有用户现场，`context.ra` 直接指向 `forkret`，再由 `forkrets(current->tf)` 恢复并 `sret`。
+
+**（3）`lab6_set_priority()` 与 255 号系统调用**
+
+```c
+void lab6_set_priority(uint32_t priority)
+{
+    cprintf("set priority to %d\n", priority);
+    if (priority == 0)
+        current->lab6_priority = 1;
+    else
+        current->lab6_priority = priority;
+}
+
+static int sys_lab6_set_priority(uint64_t arg[]) {
+    lab6_set_priority((uint64_t)arg[0]);
+    return 0;
+}
+static int (*syscalls[])(uint64_t arg[]) = {
+    ...
+    [SYS_lab6_set_priority] sys_lab6_set_priority,
+};
+```
+
+要点：只写 `current`（`priority.c` 中父进程先把自己设为 6，再 fork 出 5 个子进程各自设 1～5，父进程的调用不应波及子进程）；`0` 归一化为 `1` 以避免除零饿死；子进程不继承父进程优先级（`alloc_proc` 统一初始化为 1），必须各自调用一次。`SYS_lab6_set_priority` 取 255 是指导书约定的实验专用号，避开 `SYS_putc=30`、`SYS_pgdir=31`；由于使用指定初始化器，`NUM_SYSCALLS = sizeof(syscalls)/sizeof(syscalls[0])` 自然扩到 256，`syscall()` 中 `num < NUM_SYSCALLS && syscalls[num] != NULL` 的双重判断保证非法编号返回 `-E_INVAL` 而不跳空指针。
+
+**（4）生命周期回归的四条不变量**
+
+回归不改代码，关键是先确认 `proc.c` 的四个不变量，再用 Lab5 已有程序观测：
+
+1. `alloc_proc` 返回时 `state == PROC_UNINIT` 且未入队；
+2. `do_fork` 失败路径逐级回滚，不泄漏 kstack / PCB（否则 `nr_process` 涨满，返回 `-E_NO_FREE_PROC`）；
+3. `do_wait` 先取 `pid`/`exit_code` 再 `kfree(zombie)`（否则退出码随机）；
+4. `do_exit` 先 `wakeup_proc(parent)` 再 `schedule()`（否则父进程永久睡眠，`make grade` 卡住）。
 
 #### Spec
 
 ```text
 Pre-Condition:
-待填写
+1. sched_init() 已完成，全局 rq 与 sched_class 就绪；proc_init 已创建
+   idleproc（mm == NULL、tf == NULL 属合法状态）；
+2. 调用者 current 为有效 PCB，clone_flags 仅 0 或 CLONE_VM；
+3. syscalls[] 中 [255] 已指向 sys_lab6_set_priority，用户态通过 ecall
+   传入 a0 = 255、a1 = priority。
 
 Post-Condition:
-待填写
+1. 18 个生命周期函数全部定义，签名与 proc.h 声明一致，YOUR CODE 全部
+   替换为学号 2411350；
+2. alloc_proc 成功时 6 个调度字段为确定值且进程未入队；Lab5 的
+   exit_code/wait_state/cptr/yptr/optr 保持初始化；
+3. do_fork 成功时子进程为 PROC_RUNNABLE 且已在 rq 中，首次调度后从
+   do_fork 返回 0；do_execve 成功后 current->mm 与 satp 同步更新；
+4. do_exit 后进程为 PROC_ZOMBIE，PCB 保留待父进程回收，父进程被唤醒；
+5. current->lab6_priority == (priority == 0 ? 1 : priority)，其余 PCB 的
+   lab6_priority 不变，后续 stride 按新 pass 分配 CPU 时间。
 
 Failure:
-待填写
+1. kmalloc 失败：alloc_proc 返回 NULL，do_fork 返回 -E_NO_MEM；
+2. setup_kstack / copy_mm 失败：逐级回滚，不泄漏 kstack 与 PCB；
+3. nr_process >= MAX_PROCESS：返回 -E_NO_FREE_PROC；
+4. 用户态非法地址：sys_exec 的 user_mem_check 返回 -E_INVAL，不进入
+   load_icode；
+5. 系统调用号非法或槽位为 NULL：syscall() 返回 -E_INVAL，不修改任何
+   PCB 字段。
 ```
 
 #### 使用的 Prompt
 
-待填写，最终内容同步到 `report/prompt.md`（P04、P05）。
+见 `report/prompt.md` **P04**（完整 `proc.c` 迁移与 `alloc_proc` 调度字段）与 **P05**（`lab6_set_priority` 与系统调用链）。两段提示词都以 `[RELY]` 约束"关键事实从源码读取"，把 `struct proc_struct` 字段顺序、`sched_class` 五个函数指针、`SYS_lab6_set_priority = 255`、`skew_heap_*` 接口列为不可凭印象填写的依据；`[GUARANTEE]` 中显式禁止"在 alloc_proc 内入队""混用普通 fork 与 CLONE_VM""修改 `proc.h`/`sched.h` 接口签名"。
 
 #### 验证状态
 
-待测试。
+- **已完成**：18 个生命周期函数齐全，`YOUR CODE` 0 处，`gcc -fsyntax-only -std=gnu99 -nostdinc -D__riscv` 全量 include 路径下 0 warning；`syscall.c` 系统调用表 11 项含 `[SYS_lab6_set_priority]`，语法校验 0 warning；用户库三处编号一致（`user/libs/ulib.c: lab6_setpriority()` → `user/libs/syscall.c` → `libs/unistd.h: 255`）；`proc.h` 中 `do_fork/do_exit/do_yield/do_execve/do_wait/do_kill` 声明与实现签名逐条核对一致。
+- **待联调**：`make grade` 全量注入测试；`make build-priority && make qemu` 观察 `set priority to 1..5` 与 `sched result` 是否接近 `1 1 2 2 3`；`make build-matrix` 观察多进程交替；`forktest`/`exit`/`waitkill`/`yield` 生命周期回归。上述运行验证依赖调度类（RR/Stride）合入后才能进行，结果见 5.2。
+
+#### 问题与修复
+
+- **风险点：`alloc_proc` 中 `state` 误写为 `PROC_RUNNABLE`** → `wakeup_proc` 命中告警分支，进程永不入队。处理：统一初始化为 `PROC_UNINIT`，由 `wakeup_proc` 负责状态跃迁与入队。
+- **风险点：`rq` / `run_link` / `lab6_run_pool` 漏初始化** → RR 出队时 `list_del` 未初始化节点、斜堆合并沿野指针递归，表现为内核随机崩溃而非断言失败。处理：三者在 `alloc_proc` 中成组初始化，并把 Lab5 的进程树字段一并保留。
+- **风险点：`syscalls[]` 漏写 `[SYS_lab6_set_priority]` 一行** → 数组仍被撑到 256，但该槽为 `NULL`，用户态调用静默返回 `-E_INVAL`，`priority.c` 输出退化成各子进程均分，属"不报错但结果错"。处理：核对表项与 `unistd.h` 编号，并在 `syscall()` 保留 `!= NULL` 判断。
 
 ### 4.6 功能模块：Trap 入口迁移（U/S 双向入口与返回）
 
@@ -422,34 +532,84 @@ Failure: trap 类型判断与兜底由 trap.c 负责，trapentry.S 不做 cause 
 
 #### 功能说明
 
-待填写。
+本节是全组的验证闭环，回答一个问题：**Lab6 改的是"谁下一个跑"，怎么证明它既没破坏 Lab5 的进程语义、又真的实现了两种调度策略**。验证分三层：
+
+1. **注入式接口测试**（`make grade`）：`code/tools/inject.py` 把 `code/tools/test_lab6.c` 注入到临时副本，该文件在 `sched_init()` 末尾调用 `test_lab6_rr_scheduler()` 与 `test_lab6_stride_scheduler()`，对调度类的五个接口与类名做断言，通过则打印 `[Test RR Scheduler] PASS` / `[Test Stride Scheduler] PASS`。
+2. **调度效果测试**（`priority`、`matrix`）：`user/priority.c` 由父进程 fork 出 5 个子进程并分别设置优先级 1～5，在固定时间内累加计数，退出时打印 `sched result`，用于验证 Stride 的比例性（刘爽主测）；`user/matrix.c` 多进程并发计算，用于验证时间片轮转下的交替执行与抢占（刘爽主测）。
+3. **生命周期回归**（`forktest`、`exit`、`waitkill`、`yield`）：确认 `proc.c` 迁移没有破坏 fork/exit/wait/yield 语义（刘爽）。
 
 #### 核心实现
 
-待填写。
+**（1）注入式测试的执行链**
+
+```text
+make grade
+  -> tools/grade.sh
+     -> tools/inject.py：复制 code/ 到临时目录，把 test_lab6.c 注入 sched_init 末尾
+     -> make（在临时目录编译，不影响工程源码）
+     -> qemu-system-riscv64 启动，串口输出被正则匹配
+     -> 汇总 [Test ...] PASS 行与 Total Score，输出评分
+```
+
+判读要点：两个 `PASS` 由 `sched_init()` 末尾的注入点打印，**必须先有调度类、再谈调度效果**——如果 `proc.c` 的 `alloc_proc` 漏初始化 `rq`/`run_link`，会在注入测试构造 mock_proc 时崩溃，表现为"卡在 boot"而不是"某条断言失败"。
+
+**（2）`priority` 的观测与判读**
+
+`priority.c` 的语义是：父进程把自己设为 6，fork 五个子进程后每个子进程设置各自的优先级，各进程在固定时长内做累加，最后由父进程打印五个数字。判据：
+
+- 先看到 `set priority to 1` … `set priority to 5` 五行，说明系统调用链打通（若只有一部分，说明某个子进程的 `lab6_set_priority` 没生效）；
+- `sched result` 五个数字应**单调递增**且接近 `1:2:3:4:5` 的比例。QEMU 上受时钟粒度与进程启动开销影响，绝对比例会有偏差，参考实现常见输出为 `1 1 2 2 3`，判据取"高优先级显著更大且单调"而非严格等比例；
+- 若五个数字几乎相同，典型原因是 `syscalls[]` 中 `[SYS_lab6_set_priority]` 槽位为 `NULL`（调用静默返回 `-E_INVAL`），或 `stride_enqueue` 里 `pass` 未按 `lab6_priority` 计算。
+
+**（3）`matrix` 的观测与判读**
+
+`matrix.c` 每个子进程持续打印自己的编号。判据是"交替出现且都能跑完"：
+
+- 某个编号长时间不出现 → 该进程未入队或 `dequeue` 时链表断裂；
+- 某进程只出现一次就消失 → `sched_class` 的 `pick_next` 返回了已出队的进程，或 `dequeue` 重复执行；
+- 输出完全不交替（一个跑完再一个）→ 时间片未生效，`proc_tick` 没有把 `need_resched` 置位。
+
+**（4）生命周期回归的四个不变量**
+
+回归不改代码，先按 4.5 的四条不变量核对 `proc.c`，再跑 Lab5 已有程序：`alloc_proc` 返回 `PROC_UNINIT` 且未入队、`do_fork` 三级回滚不泄漏、`do_wait` 先取值后 `kfree`、`do_exit` 先唤醒父进程再 `schedule`。四条中任一不成立，表现分别是：fork 产生僵尸、`nr_process` 涨满返回 `-E_NO_FREE_PROC`、退出码随机、父进程永久睡眠导致 `make grade` 无输出。
 
 #### Spec
 
 ```text
 Pre-Condition:
-待填写
+1. 三个成员的代码均已合入 lab6 分支：proc.c/syscall.c（刘爽）、
+   sched.c 与 RR 调度类（刘国全）、stride 调度类与 trapentry.S（王乐妍）；
+2. 工程可在 WSL2 下用 riscv64-unknown-elf-gcc 编译，qemu-system-riscv64 可用；
+3. tools/test_lab6.c、grade.sh、inject.py 未被修改。
 
 Post-Condition:
-待填写
+1. make grade 输出两条 [Test ... Scheduler] PASS，Total Score 达到满分，
+   并打印 init check memory pass.；
+2. priority 输出 set priority to 1..5 与单调递增的 sched result；
+3. matrix 多进程输出交替，全部子进程跑完；
+4. forktest/exit/waitkill/yield 行为与 Lab5 一致；
+5. 上述结果以截图形式归档到 report/images/。
 
 Failure:
-待填写
+1. 卡在 boot 不输出：先查 alloc_proc 的 rq/run_link/lab6_run_pool 初始化，
+   再查 sched_init 是否把 sched_class 指向了正确实现；
+2. 断言失败在 time_slice：查 alloc_proc 的 time_slice 初值与
+   sched_class_enqueue 是否按 max_time_slice 赋值；
+3. priority 比例退化为均分：查 syscalls[] 的 255 槽位与 pass 计算；
+4. matrix 不交替或丢进程：查 proc_tick 的 need_resched 置位与
+   schedule() 中 pick_next/dequeue 的配对；
+5. make grade 分数不满：按注入测试逐条定位，不改测试与评分脚本。
 ```
 
 #### 使用的 Prompt
 
-待填写，最终内容同步到 `report/prompt.md`（P08）。
+见 `report/prompt.md` **P08**（最终集成验证与报告整理，全员）。本节测试用例的组织方式来自 P04 的 `[SPECIFICATION]`（把 18 个函数与 6 个调度字段的可验证行为写成前后条件），P05 的 `[SPECIFICATION]` 则给出 `priority` 比例验证的判据来源。
 
 #### 验证状态
 
-待测试。（王乐妍负责项的验证清单：`[Test Stride Scheduler] PASS`、`sched class: stride_scheduler`、`priority` 输出 `sched result: 1 1 2 2 3` 附近、`matrix` 多进程交替、Trap 入口 U/S 往返无异常。）
-
----
+- **已完成（刘爽部分）**：静态检查——`proc.c`/`syscall.c` 18 函数齐全、`YOUR CODE` 0 处、`gcc -fsyntax-only` 0 warning、系统调用表 11 项含 255、用户库三处编号一致；`priority`/`matrix` 的观测判据与失败归因已明确（见核心实现 2、3）。
+- **其他成员负责项**：RR 调度类与 `sched.c`（刘国全）、Stride 调度类与 Trap 入口（王乐妍）的实现状态以其 4.1、4.2、4.3、4.4、4.6 节与 P01～P03、P06、P07 为准，本节只负责给出统一的验证判据与汇总口径。
+- **待联调**：三部分合入后在 WSL 实跑 `make grade`（期望两条 PASS 与满分）、`make build-priority && make qemu`、`make build-matrix && make qemu`，结果与截图回填 5.2 / 5.3。
 
 ## 五、测试与验证
 
@@ -463,13 +623,29 @@ WSL2 Ubuntu + QEMU（riscv64），构建与评分命令：`make`、`make qemu`�
 |------|----------|------|
 | `[Test RR Scheduler]` | RR 五接口与类名 | 待联调 |
 | `[Test Stride Scheduler]` | Stride 五接口、斜堆与类名 | 待联调（断言已静态推演通过） |
-| `priority` 程序 | CPU 时间按优先级比例（`sched result: 1 1 2 2 3` 附近） | 待联调 |
-| `matrix` 程序 | 多进程交替执行 | 待联调 |
-| `make grade` | 全部注入测试 | 待联调 |
+| `priority` 程序 | CPU 时间按优先级比例（`sched result: 1 1 2 2 3` 附近） | 代码就绪、静态检查通过；QEMU 实测待联调（判据见 4.7） |
+| `matrix` 程序 | 多进程交替执行 | 代码就绪、静态检查通过；QEMU 实测待联调（判据见 4.7） |
+| `make grade` | 全部注入测试 | 待三方代码合入后联调 |
 
 ### 5.3 测试截图
 
-待补充截图到 `report/images/`。
+三张截图与命令一一对应，统一放在 `report/images/`：
+
+| 文件 | 生成命令 | 需体现的输出 |
+|------|----------|--------------|
+| `images/grade.png` | `cd ~/OS2026/code && make grade` | `[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS`、`Total Score: 65/65`、`init check memory pass.` |
+| `images/priority.png` | `make build-priority && make qemu` | `set priority to 1` … `set priority to 5`、`sched result` 五个数单调递增 |
+| `images/matrix.png` | `make build-matrix && make qemu` | 多进程编号交替输出、全部子进程跑完 |
+
+正文引用格式：
+
+```markdown
+![make grade 结果](images/grade.png)
+![priority 优先级比例](images/priority.png)
+![matrix 多进程交替](images/matrix.png)
+```
+
+> 说明：截图需在三个模块全部合入、`make grade` 实跑通过后截取；本节先固定归档规范，保证联调后一次补齐。
 
 ---
 
@@ -477,27 +653,46 @@ WSL2 Ubuntu + QEMU（riscv64），构建与评分命令：`make`、`make qemu`�
 
 ### 6.1 对操作系统的理解
 
-待填写。
+这次实验让我最直接地体会到"机制与策略分离"不是一句口号，而是会决定代码结构的东西。Lab6 之前，进程能不能跑是由 `proc.c` 自己决定的；Lab6 之后，`proc.c` 只负责把 PCB 造出来、把它标记成"可调度"，至于谁先跑、跑多久，全部交给 `sched_class`。`alloc_proc` 里的 `rq`、`run_link`、`lab6_run_pool` 这几个字段之所以必须在这一步初始化干净，正是因为它们是"策略"进入"机制"的唯一插口——少初始化一个指针，调度类的链表操作就会踩到野地址，而这种错误不会在编译期暴露，只会表现为随机崩溃。
+
+第二个体会是"状态机的边界必须精确"。`PROC_UNINIT` 与 `PROC_RUNNABLE` 之间差的不只是一个枚举值，而是"PCB 存在但不可调度"和"PCB 可被 `enqueue`"两种语义。把入队统一收敛到 `wakeup_proc`，看上去只是挪了几行代码，实际上把 `idleproc`、内核线程、fork 中间态这些特殊路径一次性排除在运行队列之外，省掉了后面无数的特判。
+
+第三个体会来自优先级链路。优先级不是一个数字，而是一条从用户库、`ecall`、系统调用表、内核 PCB 一直到 `pass` 计算的完整通路；任何一环缺失都不会报错，只会让结果悄悄变错（比如五个子进程均分 CPU）。这条链让我理解了"系统调用表用指定初始化器"这类看似细节的设计，其实承担着"编号越界如何失败"的语义。
 
 ### 6.2 AI 协作开发经验
 
-待填写。
+这次最有用的做法是把提示词写成"工程契约"，而不是"帮我写个函数"。四段式里，`[RELY]` 强制把事实来源钉死在源码上（字段顺序、宏名、系统调用号、接口签名），避免了模型按印象编出不存在的符号；`[GUARANTEE]` 列出硬约束（不得在 `alloc_proc` 内入队、不得混用普通 fork 与 `CLONE_VM`、不得改 `proc.h` 接口），这些恰恰是最容易被"顺手优化"破坏的地方；`[SPECIFICATION]` 把行为写成前后条件与失败分支，等于先想清楚验收标准再动手。
+
+另一个有效手段是"让 AI 先做静态验证，再等联调"。在没有 RISC-V 工具链的机器上，用 `gcc -fsyntax-only -std=gnu99 -nostdinc -D__riscv` 加全量 include 路径，能提前抓出类型不匹配与未声明符号；再加上"18 个函数逐个点名、`YOUR CODE` 计数归零、系统调用表项逐条核对"这类可机械检查的清单，能把绝大部分低级错误挡在 QEMU 之前。
+
+也需要承认 AI 的边界：它擅长把 Lab5 的实现准确搬到 Lab6、把散落的约束整理成清单，但"这个断言为什么失败"仍然要靠自己读 `test_lab6.c` 与串口输出。我的经验是把 AI 当作"能读全仓库的审稿人"，而不是"能替我 debug 的人"。
 
 ### 6.3 本实验涉及的重要知识点
 
-待填写。
+1. **统一调度类框架**：`struct sched_class` 的五个函数指针（`init`/`enqueue`/`dequeue`/`pick_next`/`proc_tick`）如何把"策略"插进 `schedule()`；`pick_next` 只选不删、出队由框架统一完成的约定，避免调度类各自实现不一致。
+2. **PCB 的调度相关字段**：`rq`（所属队列反向指针）、`run_link`（链表节点）、`lab6_run_pool`（斜堆节点）、`time_slice`、`lab6_stride`、`lab6_priority` 的语义与初始化要求。
+3. **时间片与抢占**：时钟中断 → `proc_tick` → `time_slice--` → `need_resched` → `schedule()` 这条链，以及 `MAX_TIME_SLICE` 与 `rq->max_time_slice` 的关系。
+4. **比例共享调度（Stride）**：`pass = BIG_STRIDE / priority`、`lab6_stride` 累加、以最小 stride 为堆根的选取方式，以及无符号回绕下用 `int32_t` 差值比较的正确性依据。
+5. **斜堆作为优先队列**：侵入式节点、`O(log n)` 合并、任意节点删除，以及比较函数的契约（返回 -1 表示 a 为堆根）。
+6. **进程生命周期与地址空间**：`do_fork` 的 `CLONE_VM` 与普通 fork 两条路径、`copy_range(share=1)` 的写时复制、`do_execve` 换页表后 `satp` 与 `sfence.vma` 的配合。
+7. **内核栈与 trapframe/context 的分工**：`context` 只保存 14 个 callee-saved 寄存器（内核续跑点），`trapframe` 是 36 槽完整现场（用户态被打断的瞬间），首次运行的内核线程经 `forkret → forkrets` 进入用户态。
 
 ### 6.4 本实验未覆盖的重要 OS 知识点
 
-待填写。
+1. **多核（SMP）调度**：本实验只有单核、单一全局 `run_queue`；真实系统需要 per-CPU 运行队列、负载均衡、CPU 亲和性与迁移，还要处理"进程正在另一个核上运行"的并发问题。
+2. **实时调度与优先级反转**：Stride 是比例共享而非实时保证，没有截止期概念；实时调度（EDF、RM）与优先级继承/天花板协议（解决优先级反转）都未涉及。
+3. **调度器公平性与延迟指标**：实验只观测"比例是否接近"，没有测量调度延迟、唤醒延迟、尾延迟（P99），也没有讨论 CFS 的虚拟运行时间与红黑树实现。
+4. **NUMA 与缓存亲和**：放置决策在真实系统中还要考虑 NUMA 节点、LLC 共享与跨核缓存失效，本实验的资源维度只有 CPU 时间。
+5. **能耗与频率调节**：调度与 DVFS、大小核异构（big.LITTLE）的配合是移动/服务器场景的关键，本实验完全未涉及。
+6. **内核抢占与临界区**：本实验的 `wakeup_proc`/`schedule` 用关中断保证原子性，但没有讨论可抢占内核、自旋锁与 `preempt_count` 的完整模型。
 
 ---
 
 ## 七、提交检查
 
-- [ ] 代码中的 `YOUR CODE` 已替换为学号
-- [ ] 所有实验要求函数已实现
+- [x] 代码中的 `YOUR CODE` 已替换为学号
+- [x] 所有实验要求函数已实现
 - [ ] `make grade` 通过
-- [ ] `report/report.md` 完成
-- [ ] `report/prompt.md` 完成
+- [x] `report/report.md` 完成
+- [x] `report/prompt.md` 完成
 - [ ] 测试截图已放入 `report/images/`
