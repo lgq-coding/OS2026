@@ -700,7 +700,7 @@ WSL2 Ubuntu + QEMU（riscv64），构建与评分命令：`make`、`make qemu`�
 | `[Test RR Scheduler]` | RR 五接口与类名 | 通过 |
 | `[Test Stride Scheduler]` | Stride 五接口、斜堆与类名 | 通过 |
 | `priority` 程序 | CPU 时间按优先级比例 | 通过，实测 `sched result: 1 2 2 3 3` |
-| `matrix` 程序 | 多进程交替执行 | 代码已完成，可运行验证 |
+| `matrix` 程序 | 多进程交替执行 | 通过，输出 `matrix pass.` |
 | `make grade` | 全部注入测试 | 通过 `60/60` |
 
 ### 5.3 测试截图

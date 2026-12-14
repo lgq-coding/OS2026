@@ -239,7 +239,7 @@ Failure：
 
 ### 结果
 
-`proc.c` 迁移为 1002 行，18 个生命周期函数齐全，`YOUR CODE` 残留 0 处并全部替换为学号 `2411350`；Lab5 的 `exit_code`/`wait_state`/`cptr`/`yptr`/`optr` 与 Lab6 的 6 个调度字段同在 `alloc_proc` 中初始化。`gcc -fsyntax-only -std=gnu99 -nostdinc -D__riscv -D__riscv_xlen=64` 在完整 include 路径下 0 warning。运行期行为（`make grade`、`priority`、`matrix`）待调度类合入后联调，详见 4.5 与 5.2。
+`proc.c` 迁移为 1002 行，18 个生命周期函数齐全，`YOUR CODE` 残留 0 处并全部替换为学号 `2411350`；Lab5 的 `exit_code`/`wait_state`/`cptr`/`yptr`/`optr` 与 Lab6 的 6 个调度字段同在 `alloc_proc` 中初始化。`gcc -fsyntax-only -std=gnu99 -nostdinc -D__riscv -D__riscv_xlen=64` 在完整 include 路径下 0 warning。后续实际联调得到 `make grade` 60/60、`priority` 的 `sched result: 1 2 2 3 3` 与 `matrix pass.`，详见 4.5 与 5.2。
 
 ---
 
@@ -324,7 +324,7 @@ Failure：
 
 ### 结果
 
-`syscall.c` 为 130 行，系统调用表 11 项且 `[SYS_lab6_set_priority] = sys_lab6_set_priority` 已就位，`sys_gettime` 保留；`gcc -fsyntax-only` 0 warning。用户库链路三处编号一致：`user/libs/ulib.c: lab6_setpriority()` → `user/libs/syscall.c: syscall(SYS_lab6_set_priority, …)` → `libs/unistd.h: 255`。`lab6_set_priority()` 只写 `current`，`0` 归一化为 `1`，子进程不继承父进程优先级（由 `alloc_proc` 统一初始化为 1，须各自调用一次），与 `user/priority.c` 的用法一致。运行期比例验证（`set priority to 1..5` 与 `sched result`）待调度类合入后联调，见 4.5 与 5.2。
+`syscall.c` 为 130 行，系统调用表 11 项且 `[SYS_lab6_set_priority] = sys_lab6_set_priority` 已就位，`sys_gettime` 保留；`gcc -fsyntax-only` 0 warning。用户库链路三处编号一致：`user/libs/ulib.c: lab6_setpriority()` → `user/libs/syscall.c: syscall(SYS_lab6_set_priority, …)` → `libs/unistd.h: 255`。`lab6_set_priority()` 只写 `current`，`0` 归一化为 `1`，子进程不继承父进程优先级（由 `alloc_proc` 统一初始化为 1，须各自调用一次），与 `user/priority.c` 的用法一致。运行期验证已通过：`priority` 输出 `set priority to 1..5`，`sched result: 1 2 2 3 3`；`matrix` 输出 `matrix pass.`。
 
 ---
 
@@ -570,6 +570,6 @@ Failure:
 Total Score: 60/60
 ```
 
-`priority` 实跑输出 `sched result: 1 2 2 3 3`，满足高优先级进程获得更多 CPU 时间的目标。报告中的代码实现和 Prompt 已同步更新；最终截图仍需从实际终端保存到 `report/images/`。
+`priority` 实跑输出 `sched result: 1 2 2 3 3`，`matrix` 实跑输出 `matrix pass.`，满足优先级调度和多进程交替执行目标。报告中的代码实现和 Prompt 已同步更新；最终截图仍需从实际终端保存到 `report/images/`。
 
 ---
