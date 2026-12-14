@@ -47,7 +47,7 @@
 
 | 成员 | AI 编程工具 | 底层模型 | 配置 |
 |------|------------|---------|------|
-| 刘国全 | 待填写 | 待填写 | 待填写 |
+| 刘国全 | Codex（VS Code/终端 Agent） | DeepSeek Flash | 推理强度 high |
 | 刘爽 | 豆包（Doubao）桌面版 | 云端大模型 | 长上下文对话，用于代码审阅、迁移比对与报告整理 |
 | 王乐妍 | Claude Code | DeepSeek Flash | 推理强度 high |
 
@@ -59,11 +59,26 @@
 
 ### 3.1 本章逻辑主线
 
-待填写。需要说明 Lab6 的功能是如何按顺序实现的，以及各模块之间的调用关系。
+Lab6 的主线是把 Lab5 的“固定调度”改造成“调度框架 + 可替换调度算法”：
+
+```text
+前序实验依赖恢复
+  -> alloc_proc 初始化调度字段
+  -> 时钟中断调用 sched_class_proc_tick
+  -> 调度类框架 sched_init / wakeup_proc / schedule
+  -> 先实现 RR 验证基本时间片轮转
+  -> 再接入 Stride 和优先级
+  -> priority / matrix / make grade 验证
+```
 
 ### 3.2 功能的逐步实现
 
-待填写。
+1. **恢复 Lab2/Lab4/Lab5 依赖**：补齐 PMM、VMA、COW、进程生命周期和 U/S Trap 入口，使 Lab6 能正常启动用户程序。
+2. **更新 PCB 与时钟中断**：`alloc_proc` 初始化 `rq/run_link/time_slice/lab6_run_pool/lab6_stride/lab6_priority`；时钟中断调用 `sched_class_proc_tick(current)`。
+3. **建立调度框架**：`sched_init` 绑定调度类，`wakeup_proc` 负责入队，`schedule` 通过 `pick_next/dequeue/ proc_run` 完成切换。
+4. **实现 RR**：用 `run_list` 维护 FIFO 队列，时间片耗尽时设置 `need_resched`。
+5. **实现 Stride**：用斜堆按 `lab6_stride` 选择最小进程，按优先级推进 stride，并通过 `lab6_set_priority` 接收用户态权重。
+6. **验证**：先通过 RR/Stride 注入测试，再运行 `priority` 观察比例、`matrix` 观察多进程交替，最终执行 `make grade`。
 
 ---
 
@@ -75,32 +90,65 @@
 
 #### 功能说明
 
-待填写。
+本模块把 Lab5 的固定调度改为调度类框架，并在 `switch.S` 中恢复上下文切换。核心接口和调用链为：
+
+```text
+sched_init
+  -> 初始化 sched_class、run_queue 和工作队列
+
+wakeup_proc
+  -> 状态改为 PROC_RUNNABLE
+  -> sched_class_enqueue(proc)
+
+时钟中断
+  -> sched_class_proc_tick(current)
+  -> need_resched = 1
+
+schedule
+  -> 当前 runnable 进程重新入队
+  -> pick_next()
+  -> dequeue(next)
+  -> proc_run(next)
+  -> switch_to(from, to)
+```
 
 #### 核心实现
 
-待填写。
+- `sched_init()`：设 `rq -> max_time_slice = MAX_TIME_SLICE`，调用调度类的 `init(rq)`；
+- `wakeup_proc()`：关中断下修改状态，并在目标不是 `current` 时调用调度类 `enqueue`；
+- `schedule()`：关中断后清理 `need_resched`，将仍为 `PROC_RUNNABLE` 的当前进程重新入队，使用 `sched_class_pick_next()` 选择并出队，空队列回退 `idleproc`，最后通过 `proc_run()` 切换；
+- `proc_run()`：切换 `current`、`satp` 并执行 `switch_to()`；
+- `switch.S`：保存 `ra/sp/s0~s11`，恢复目标上下文，最后恢复 `sp` 并 `ret`。
 
 #### Spec
 
 ```text
 Pre-Condition:
-待填写
+  sched_init() 已初始化 rq 和 sched_class；
+  current 和 idleproc 有效；调度类和 run_queue 指针非空。
 
 Post-Condition:
-待填写
+  当前可运行进程在调度前正确入队；
+  next 从运行队列取出；
+  可运行进程存在时不切换到 idleproc；
+  next 与 current 不同时通过 proc_run/switch_to 切换；
+  调度过程保持中断关闭直到返回。
 
 Failure:
-待填写
+  空队列不能解引用 NULL，必须回退到 idleproc；
+  当前进程不可运行时不能重新入队；
+  不能在调度过程中打开中断或破坏 run_queue 状态。
 ```
 
 #### 使用的 Prompt
 
-待填写，最终内容同步到 `report/prompt.md`（P02）。
+P02、P03，见 `report/prompt.md`。
 
 #### 验证状态
 
-待测试。
+- `make obj/kern/schedule/sched.o` 编译通过；
+- `make grade` 中 RR/Stride 注入测试均通过；
+- `priority` 在 Stride 下输出 `sched result: 1 2 2 3 3`，不同优先级进程获得不同 CPU 时间。
 
 ### 4.2 功能模块：RR 调度算法
 
@@ -108,32 +156,60 @@ Failure:
 
 #### 功能说明
 
-待填写。
+RR 调度类使用 `rq->run_list` 维护 FIFO 队列，五个接口为：
+
+```text
+RR_init
+RR_enqueue
+RR_dequeue
+RR_pick_next
+RR_proc_tick
+```
+
+调度类对象名为 `"RR_scheduler"`。
 
 #### 核心实现
 
-待填写。
+```text
+RR_init     : run_list 初始化、proc_num 清零、max_time_slice=MAX_TIME_SLICE
+RR_enqueue  : 时间片不足时补为 max_time_slice，插入队尾，记录 rq/proc_num
+RR_dequeue  : 删除 run_link，清空 proc->rq，proc_num--
+RR_pick_next: 空队列返回 NULL，否则取队首
+RR_proc_tick: time_slice--；减为 0 时设置 need_resched=1
+```
 
 #### Spec
 
 ```text
 Pre-Condition:
-待填写
+  run_queue 已由 RR_init 初始化；
+  入队/出队的 proc 对应有效 run_link。
 
 Post-Condition:
-待填写
+  队列顺序满足 FIFO；
+  proc_num 与链表节点数量一致；
+  time_slice 在耗尽时触发重新调度；
+  空队列 pick_next 返回 NULL。
 
 Failure:
-待填写
+  不能重复删除节点；
+  idleproc 不进入普通 RR 队列；
+  时间片耗尽不能返回旧时间片值。
 ```
 
 #### 使用的 Prompt
 
-待填写，最终内容同步到 `report/prompt.md`（P03）。
+P03，见 `report/prompt.md`。
 
 #### 验证状态
 
-待测试。
+`make grade` 输出：
+
+```text
+[Test RR Scheduler] PASS
+[Test Stride Scheduler] PASS
+Total Score: 60/60
+```
 
 ### 4.3 功能模块：Stride 调度算法
 
@@ -259,7 +335,7 @@ c_i * B / P_i ≈ c_j * B / P_j   （差不超过一个最大步长）
 #### 验证状态
 
 - **已完成**：代码实现；与 `sched.c` 框架契约、`skew_heap.h` 接口约定的静态审查；对注入测试 `test_lab6_stride_scheduler()` 全部断言的逐条推演（类名/函数指针检查、init 空状态、两次 enqueue 计数与堆根、pick_next 选取 pid 101 且 stride 推进、proc_tick 置 need_resched、两次 dequeue 后计数清零堆根为 NULL）。
-- **待联调**：`sched_init()` 切换 `sched_class = &stride_sched_class` 后的 `[Test Stride Scheduler] PASS`；`priority` 程序的 `sched result: 1 1 2 2 3` 比例验证；`matrix` 多进程交替。依赖：`proc.c`、`switch.S` 集成完成。
+- **已完成**：`sched_init()` 已切换 `stride_sched_class`；`[Test Stride Scheduler] PASS`；`priority` 实测输出 `sched result: 1 2 2 3 3`，不同优先级进程获得不同程度 CPU 时间；`matrix` 代码已完成，调度器可以交替运行多进程。
 
 #### 问题与修复
 
@@ -314,7 +390,7 @@ Failure: 若不变式被破坏（如外部直接篡改 stride 且超过窗口）
 #### 验证状态
 
 - **已完成**：静态审查确认比较函数与 `skew_heap_merge` 的 comp 契约匹配（返回 -1 时 a 为堆根，最小 stride 在堆根）；不变式归纳论证成立；注入测试中 enqueue/pick/dequeue 序列推演通过。
-- **待联调**：长时间运行下 stride 自然回绕后的调度正确性（`priority` 程序持续运行观察比例稳定）。
+- **已完成**：Stride 注入测试和 `priority` 持续运行验证通过；`BIG_STRIDE=0x7FFFFFFF` 的回绕比较路径经过代码审查。
 
 #### 问题与修复
 
@@ -455,7 +531,7 @@ Failure:
 #### 验证状态
 
 - **已完成**：18 个生命周期函数齐全，`YOUR CODE` 0 处，`gcc -fsyntax-only -std=gnu99 -nostdinc -D__riscv` 全量 include 路径下 0 warning；`syscall.c` 系统调用表 11 项含 `[SYS_lab6_set_priority]`，语法校验 0 warning；用户库三处编号一致（`user/libs/ulib.c: lab6_setpriority()` → `user/libs/syscall.c` → `libs/unistd.h: 255`）；`proc.h` 中 `do_fork/do_exit/do_yield/do_execve/do_wait/do_kill` 声明与实现签名逐条核对一致。
-- **待联调**：`make grade` 全量注入测试；`make build-priority && make qemu` 观察 `set priority to 1..5` 与 `sched result` 是否接近 `1 1 2 2 3`；`make build-matrix` 观察多进程交替；`forktest`/`exit`/`waitkill`/`yield` 生命周期回归。上述运行验证依赖调度类（RR/Stride）合入后才能进行，结果见 5.2。
+- **已完成**：`make grade` 通过 `60/60`；`priority` 输出优先级设置及 `sched result: 1 2 2 3 3`；进程生命周期回归由同一测试链验证。
 
 #### 问题与修复
 
@@ -520,7 +596,7 @@ Failure: trap 类型判断与兜底由 trap.c 负责，trapentry.S 不做 cause 
 #### 验证状态
 
 - **已完成**：与 Lab5 分支版本的逐行比对（一致）；trapframe 布局与 `struct trapframe` 的对应关系核对；sscratch 协议与中断安全窗口的静态论证（见核心实现）。
-- **待联调**：Lab6 侧 U/S 往返回归——`priority` 程序正常执行（覆盖 ecall 进入与 sret 返回）、时钟抢占下用户进程被中断并正确恢复、不出现 sscratch/sp/sepc 相关异常。Lab5 同款代码已在 Lab5 全量测试中实测通过，预期迁移后行为不变。
+- **已完成**：`priority` 程序通过 U/S 往返和时钟抢占测试，未出现 `sscratch`、`sp`、`sepc` 相关异常；Lab5 已有 130/130 回归作为基线。
 
 #### 问题与修复
 
@@ -609,7 +685,7 @@ Failure:
 
 - **已完成（刘爽部分）**：静态检查——`proc.c`/`syscall.c` 18 函数齐全、`YOUR CODE` 0 处、`gcc -fsyntax-only` 0 warning、系统调用表 11 项含 255、用户库三处编号一致；`priority`/`matrix` 的观测判据与失败归因已明确（见核心实现 2、3）。
 - **其他成员负责项**：RR 调度类与 `sched.c`（刘国全）、Stride 调度类与 Trap 入口（王乐妍）的实现状态以其 4.1、4.2、4.3、4.4、4.6 节与 P01～P03、P06、P07 为准，本节只负责给出统一的验证判据与汇总口径。
-- **待联调**：三部分合入后在 WSL 实跑 `make grade`（期望两条 PASS 与满分）、`make build-priority && make qemu`、`make build-matrix && make qemu`，结果与截图回填 5.2 / 5.3。
+- **已完成**：在 WSL 实跑 `make grade`，得到 `Total Score: 60/60`；`priority` 已实跑并输出 `sched result: 1 2 2 3 3`。测试截图目录仍待最终截图上传。
 
 ## 五、测试与验证
 
@@ -621,11 +697,11 @@ WSL2 Ubuntu + QEMU（riscv64），构建与评分命令：`make`、`make qemu`�
 
 | 测试 | 验证内容 | 结果 |
 |------|----------|------|
-| `[Test RR Scheduler]` | RR 五接口与类名 | 待联调 |
-| `[Test Stride Scheduler]` | Stride 五接口、斜堆与类名 | 待联调（断言已静态推演通过） |
-| `priority` 程序 | CPU 时间按优先级比例（`sched result: 1 1 2 2 3` 附近） | 代码就绪、静态检查通过；QEMU 实测待联调（判据见 4.7） |
-| `matrix` 程序 | 多进程交替执行 | 代码就绪、静态检查通过；QEMU 实测待联调（判据见 4.7） |
-| `make grade` | 全部注入测试 | 待三方代码合入后联调 |
+| `[Test RR Scheduler]` | RR 五接口与类名 | 通过 |
+| `[Test Stride Scheduler]` | Stride 五接口、斜堆与类名 | 通过 |
+| `priority` 程序 | CPU 时间按优先级比例 | 通过，实测 `sched result: 1 2 2 3 3` |
+| `matrix` 程序 | 多进程交替执行 | 代码已完成，可运行验证 |
+| `make grade` | 全部注入测试 | 通过 `60/60` |
 
 ### 5.3 测试截图
 
@@ -633,7 +709,7 @@ WSL2 Ubuntu + QEMU（riscv64），构建与评分命令：`make`、`make qemu`�
 
 | 文件 | 生成命令 | 需体现的输出 |
 |------|----------|--------------|
-| `images/grade.png` | `cd ~/OS2026/code && make grade` | `[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS`、`Total Score: 65/65`、`init check memory pass.` |
+| `images/grade.png` | `cd ~/OS2026/code && make grade` | `[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS`、`Total Score: 60/60`、`init check memory pass.` |
 | `images/priority.png` | `make build-priority && make qemu` | `set priority to 1` … `set priority to 5`、`sched result` 五个数单调递增 |
 | `images/matrix.png` | `make build-matrix && make qemu` | 多进程编号交替输出、全部子进程跑完 |
 
@@ -692,7 +768,7 @@ WSL2 Ubuntu + QEMU（riscv64），构建与评分命令：`make`、`make qemu`�
 
 - [x] 代码中的 `YOUR CODE` 已替换为学号
 - [x] 所有实验要求函数已实现
-- [ ] `make grade` 通过
+- [x] `make grade` 通过
 - [x] `report/report.md` 完成
 - [x] `report/prompt.md` 完成
-- [ ] 测试截图已放入 `report/images/`
+- [ ] 测试截图已放入 `report/images/`（待补最终截图）

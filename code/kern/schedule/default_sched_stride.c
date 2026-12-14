@@ -5,8 +5,6 @@
 #include <default_sched.h>
 #include <stdio.h>
 
-//lab6 function3 YOUR CODE
-
 #define BIG_STRIDE 0x7FFFFFFF
 
 /*
@@ -53,6 +51,7 @@ stride_enqueue(struct run_queue *rq, struct proc_struct *proc) {
 static void
 stride_dequeue(struct run_queue *rq, struct proc_struct *proc) {
     rq->lab6_run_pool = skew_heap_remove(rq->lab6_run_pool, &(proc->lab6_run_pool), proc_stride_comp_f);
+    proc->rq = NULL;
     rq->proc_num --;
 }
 

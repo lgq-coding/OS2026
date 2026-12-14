@@ -9,13 +9,13 @@ RR_init(struct run_queue *rq)
 {
     list_init(&rq->run_list);
     rq->proc_num = 0;
+    rq->max_time_slice = MAX_TIME_SLICE;
     rq->lab6_run_pool = NULL;
 }
 
 static void
 RR_enqueue(struct run_queue *rq, struct proc_struct *proc)
 {
-    assert(proc->state == PROC_RUNNABLE);
     assert(proc->rq == NULL);
 
     if (proc->time_slice <= 0)

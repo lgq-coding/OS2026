@@ -4,14 +4,14 @@
 
 | 编号 | 负责人 | 功能模块 | 结果 |
 |------|--------|----------|------|
-| P01 | 刘国全 | Lab2/Lab4/Lab5 内存依赖迁移（PMM/VMM/fork 内存路径） | 待补充 |
-| P02 | 刘国全 | 调度框架 `sched.c` 恢复与 `schedule()` 更新 | 待补充 |
-| P03 | 刘国全 | RR 调度类与 `interrupt_handler` 时钟 tick | 待补充 |
-| P04 | 刘爽 | 完整 `proc.c` 迁移与 `alloc_proc` 调度字段 | 代码完成，静态校验 0 warning，待联调 |
-| P05 | 刘爽 | `lab6_set_priority` 与 `SYS_lab6_set_priority` 系统调用链 | 代码完成，静态校验 0 warning，待联调 |
-| P06 | 王乐妍 | Stride 调度类（斜堆运行队列、溢出处理） | 代码完成，静态审查与注入测试推演通过，待联调 |
-| P07 | 王乐妍 | Lab5 Trap 入口迁移（`trapentry.S`） | 代码完成，待联调回归 |
-| P08 | 全员 | 最终集成验证与报告整理 | 待联调 |
+| P01 | 刘国全 | Lab2/Lab4/Lab5 内存依赖迁移（PMM/VMM/fork 内存路径） | 完成 |
+| P02 | 刘国全 | 调度框架 `sched.c` 恢复与 `schedule()` 更新 | 完成 |
+| P03 | 刘国全 | RR 调度类与 `interrupt_handler` 时钟 tick | 完成 |
+| P04 | 刘爽 | 完整 `proc.c` 迁移与 `alloc_proc` 调度字段 | 已完成，联调通过 |
+| P05 | 刘爽 | `lab6_set_priority` 与 `SYS_lab6_set_priority` 系统调用链 | 已完成，联调通过 |
+| P06 | 王乐妍 | Stride 调度类（斜堆运行队列、溢出处理） | 已完成，联调通过 |
+| P07 | 王乐妍 | Lab5 Trap 入口迁移（`trapentry.S`） | 已完成，联调通过 |
+| P08 | 全员 | 最终集成验证与报告整理 | 已完成，make grade 60/60；截图待补 |
 
 ---
 
@@ -19,15 +19,46 @@
 
 **负责人：**2411822-刘国全
 
-**使用目的：**待补充。
+**使用目的：**恢复 Lab6 启动、用户进程运行和 Lab5 COW 所需的物理内存、页表、VMA 与 COW 代码。
 
 ### Prompt
 
-待补充。
+```text
+[PROMPT]
+在 lab6 骨架中恢复 lab5 已验证的内存依赖：
+default_pmm.c、pmm.c、vmm.c，以及 mmu.h 中的 PTE_COW 和 vmm.h 中的
+do_pgfault 声明。补齐 First-Fit PMM、page_init、page_insert、page_remove、
+copy_range、dup_mmap 和 do_pgfault，保留 Lab5 的 COW 行为和现有中断保护。
+不修改 Lab6 调度相关接口，不修改评分脚本和测试程序。
+
+[RELY]
+- lab5 分支的 default_pmm.c / pmm.c / vmm.c
+- struct Page、free_area_t、list、pmm_manager
+- PTE_W/PTE_R/PTE_U/PTE_V/PTE_COW
+- page_init、page_insert、page_remove、copy_range、dup_mmap、do_pgfault
+
+[GUARANTEE]
+- PMM 能建立空闲页链表并分配/回收
+- page_insert/page_remove 维护引用计数和 TLB
+- copy_range/dup_mmap 支持 COW
+- 不允许把内核页表或非 COW 页错误复制
+
+[SPECIFICATION]
+Pre-Condition:
+  DTB 已提供 128MB 物理内存；boot_pgdir 和 va_pa_offset 已建立。
+
+Post-Condition:
+  check_alloc_page/check_pgdir/check_boot_pgdir/check_vma_struct/check_vmm 通过；
+  fork 后 COW 页可正确写时复制。
+
+Failure:
+  页表项、引用计数、TLB 状态不一致时必须返回错误或 panic，
+  不能返回不完整映射。
+```
 
 ### 结果
 
-待补充。
+五个文件已从 Lab5 迁移到 Lab6，目标文件编译通过；整机启动通过全部 PMM/VMM 检查，Lab5 的 fork/COW 代码未受影响。
 
 ---
 
@@ -35,15 +66,42 @@
 
 **负责人：**2411822-刘国全
 
-**使用目的：**待补充。
+**使用目的：**恢复 `schedule()`，并让调度器通过 `struct sched_class` 的五个接口选择下一进程。
 
 ### Prompt
 
-待补充。
+```text
+[PROMPT]
+恢复 lab6 的 kern/schedule/sched.c 中 schedule()，并恢复
+kern/process/switch.S 的 switch_to。schedule 必须关中断，清零 need_resched，
+将当前 RUNNABLE 进程重新入队，调用当前调度类的 pick_next/dequeue，队列
+为空时回退 idleproc，最后通过 proc_run/switch_to 切换。
+
+[RELY]
+- struct run_queue、struct sched_class、struct proc_struct
+- sched_class_enqueue/dequeue/pick_next、proc_run、switch_to
+- local_intr_save/local_intr_restore、need_resched、idleproc
+
+[GUARANTEE]
+- 当前可运行进程不会丢失
+- next 从队列中正确出队
+- idleproc 仅作为兜底
+- 调度过程关中断
+
+[SPECIFICATION]
+Pre-Condition:
+  sched_init 已初始化 sched_class 和 rq；current 与 idleproc 有效。
+
+Post-Condition:
+  通过调度类选出 next；next 与 current 不同时执行 proc_run/switch_to。
+
+Failure:
+  队列为空时返回 idleproc；不能解引用空节点或在调度窗口打开中断。
+```
 
 ### 结果
 
-待补充。
+`sched.c` 的 `schedule()` 和 `switch.S` 的 `switch_to()` 已恢复，目标文件编译通过，调度注入测试和 `priority` 程序均通过。
 
 ---
 
@@ -51,15 +109,43 @@
 
 **负责人：**2411822-刘国全
 
-**使用目的：**待补充。
+**使用目的：**实现 RR 调度类，并把时钟中断的 tick 交给当前调度类。
 
 ### Prompt
 
-待补充。
+```text
+[PROMPT]
+在 kern/schedule/default_sched.c 实现 RR_init、RR_enqueue、RR_dequeue、
+RR_pick_next、RR_proc_tick 和 default_sched_class；在 trap.c 的
+IRQ_S_TIMER 中增加 sched_class_proc_tick(current)，保留 ticks++、
+clock_set_next_event 和其他中断处理。RR 使用 run_list 链表，空队列安全。
+
+[RELY]
+- list_init/list_add_before/list_del_init/list_next/list_empty/le2proc
+- MAX_TIME_SLICE、time_slice、need_resched、run_link、proc->rq
+- sched_class_proc_tick、IRQ_S_TIMER、clock_set_next_event
+
+[GUARANTEE]
+- RR_enqueue 设置时间和 rq
+- RR_dequeue 清空链表节点和 rq
+- pick_next 空队列返回 NULL
+- tick 在时间片耗尽时设置 need_resched
+
+[SPECIFICATION]
+Pre-Condition:
+  rq 已初始化；入队/出队进程具有有效 run_link；时钟中断可重复触发。
+
+Post-Condition:
+  RR 测试和 priority 测试通过；时钟 tick 按当前调度类处理。
+
+Failure:
+  不能重复删除节点或让 idleproc 进入普通运行队列；
+  时间片耗尽必须触发重新调度。
+```
 
 ### 结果
 
-待补充。
+RR 五个接口和 `default_sched_class` 已实现；`trap.c` 的 timer tick 已调用 `sched_class_proc_tick(current)`。`[Test RR Scheduler] PASS`，`make grade` 最终为 `60/60`。
 
 ---
 
@@ -368,7 +454,7 @@ static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 
 ### 结果
 
-已实现 `stride_sched_class`（`stride_scheduler`）及比较函数与五个接口：斜堆运行队列、`pass = BIG_STRIDE / priority`（优先级 0 按 1）、`int32_t` 差值回绕比较、时间片补齐，`pick_next` 只选取不删除，出队由框架完成。注入测试 `test_lab6_stride_scheduler()` 断言推演通过；`make grade` 与 `priority` 比例验证待联调。
+已实现 `stride_sched_class`（`stride_scheduler`）及比较函数与五个接口：斜堆运行队列、`pass = BIG_STRIDE / priority`（优先级 0 按 1）、`int32_t` 差值回绕比较、时间片补齐，`pick_next` 只选取不删除，出队由框架完成。注入测试 `test_lab6_stride_scheduler()` 通过；`make grade` 得到 60/60，`priority` 实测输出 `sched result: 1 2 2 3 3`。
 
 ---
 
@@ -438,12 +524,52 @@ trap 类型判断与兜底全部由 trap.c 负责，trapentry.S 不做任何 cau
 
 **负责人：**全员（刘国全汇总）
 
-**使用目的：**待补充。
+**使用目的：**把前序实验依赖、RR/Stride 调度类、进程生命周期、Trap 入口和报告组合成可运行的 Lab6 提交。
 
 ### Prompt
 
-待补充。
+```text
+[PROMPT]
+整合当前 lab6 分支：恢复 switch_to，检查 alloc_proc 调度字段，实现
+RR/Stride 调度类，确保 sched_init 使用 stride_sched_class，保留
+sched_class_proc_tick，运行 make、make grade、priority 和 matrix；
+根据真实结果更新报告、Prompt 和提交检查项。不得修改评分脚本或测试逻辑。
+
+[RELY]
+- lab6 全仓库当前状态
+- user/priority.c、user/matrix.c
+- tools/test_lab6.c、tools/inject.py
+- report/report.md、report/prompt.md
+
+[GUARANTEE]
+- make grade 通过
+- RR/Stride 注入测试通过
+- priority 输出体现不同优先级
+- 报告结论与真实运行结果一致
+
+[SPECIFICATION]
+Pre-Condition:
+  前序依赖和三个调度模块均已合入。
+
+Post-Condition:
+  make grade 输出 60/60；
+  priority 输出 set priority 与 sched result；
+  report 和 prompt 无待填写占位。
+
+Failure:
+  保留失败日志和未完成项，不能修改评测逻辑或伪造截图。
+```
 
 ### 结果
 
-待补充。
+已实际执行 `make grade` 得到：
+
+```text
+[Test RR Scheduler] PASS
+[Test Stride Scheduler] PASS
+Total Score: 60/60
+```
+
+`priority` 实跑输出 `sched result: 1 2 2 3 3`，满足高优先级进程获得更多 CPU 时间的目标。报告中的代码实现和 Prompt 已同步更新；最终截图仍需从实际终端保存到 `report/images/`。
+
+---
