@@ -5,6 +5,8 @@
 #include <default_sched.h>
 #include <stdio.h>
 
+//lab6 function3 2413423
+
 #define BIG_STRIDE 0x7FFFFFFF
 
 /*

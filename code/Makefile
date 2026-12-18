@@ -10,9 +10,9 @@ ifndef GCCPREFIX
 GCCPREFIX := riscv64-unknown-elf-
 endif
 
-# try to infer the correct QEMU
+# Prefer the local 4.1.1 debug QEMU when available; fall back to PATH.
 ifndef QEMU
-QEMU := qemu-system-riscv64
+QEMU := $(shell if [ -x "$(HOME)/riscv/bin/qemu-system-riscv64-4.1.1-debug" ]; then printf '%s\n' "$(HOME)/riscv/bin/qemu-system-riscv64-4.1.1-debug"; else printf '%s\n' qemu-system-riscv64; fi)
 endif
 
 ifndef SPIKE

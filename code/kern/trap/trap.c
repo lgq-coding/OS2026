@@ -93,6 +93,7 @@ void print_regs(struct pushregs *gpr)
 extern struct mm_struct *check_mm_struct;
 
 //lab3 function2 2411350
+//lab6 function1-2 2411350 update interrupt_handler
 /* ---------------------------------------------------------------
  * Liu Shuang (2411350): interrupt_handler()
  * Only interrupts are handled here.

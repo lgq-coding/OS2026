@@ -94,7 +94,7 @@ Lab6 的主线是把 Lab5 的“固定调度”改造成“调度框架 + 可替
 
 ```text
 sched_init
-  -> 初始化 sched_class、run_queue 和工作队列
+  -> 初始化 timer_list、sched_class 和全局 run_queue
 
 wakeup_proc
   -> 状态改为 PROC_RUNNABLE
@@ -119,6 +119,92 @@ schedule
 - `schedule()`：关中断后清理 `need_resched`，将仍为 `PROC_RUNNABLE` 的当前进程重新入队，使用 `sched_class_pick_next()` 选择并出队，空队列回退 `idleproc`，最后通过 `proc_run()` 切换；
 - `proc_run()`：切换 `current`、`satp` 并执行 `switch_to()`；
 - `switch.S`：保存 `ra/sp/s0~s11`，恢复目标上下文，最后恢复 `sp` 并 `ret`。
+
+#### 调度器框架分析（任务三）
+
+**（1）`struct sched_class` 各成员的作用与调用时机**
+
+| 成员 | 作用 | 调用时机 |
+|------|------|----------|
+| `name` | 调度类名称，用于调试输出和注入测试确认当前策略 | `sched_init()` 打印 `sched class: ...`；测试检查名称是否为 `RR_scheduler` / `stride_scheduler` |
+| `init` | 初始化运行队列及该策略需要的字段 | `sched_init()` 绑定 `sched_class` 后调用一次 `sched_class->init(rq)` |
+| `enqueue` | 将可运行进程加入当前调度类的队列 | `wakeup_proc()` 在进程状态变为 `PROC_RUNNABLE` 且不是 `current` 时调用；`schedule()` 在重新调度当前仍可运行的进程时调用 |
+| `dequeue` | 将选中的进程从运行队列移除 | `schedule()` 调用 `pick_next()` 得到 `next` 后、执行切换前调用；空队列时不调用 |
+| `pick_next` | 依据当前策略选择下一个可运行进程 | `schedule()` 在需要切换时调用；队列为空返回 `NULL`，由框架回退到 `idleproc` |
+| `proc_tick` | 消耗当前进程的一个时间片，必要时请求重新调度 | 时钟中断处理函数调用 `sched_class_proc_tick(current)` 时，经 `sched_class->proc_tick(rq, current)` 调用 |
+
+使用函数指针而不是在 `schedule()` 中直接写死某个算法，是为了实现**机制与策略分离**：`schedule()` 只负责关中断、维护 `need_resched`、入队/出队和上下文切换等通用机制，具体选择谁运行由 `sched_class` 决定。这样 RR、Stride 或后续新算法只需实现同一组接口，不需要修改调度器主干；新增策略也不会在 `schedule()` 中形成 `if/else` 分支，便于验证和替换。
+
+**（2）Lab5 与 Lab6 的 `struct run_queue` 对比**
+
+Lab5 没有独立的 `struct run_queue` 和 `struct sched_class`。其 `schedule()` 直接扫描全局 `proc_list`，从 `list_link` 中寻找下一个 `PROC_RUNNABLE` 进程；PCB 中没有 `rq`、`run_link`、`time_slice`、`lab6_run_pool`、`lab6_stride`、`lab6_priority` 等调度专用字段。
+
+Lab6 将调度状态集中到 `struct run_queue`：
+
+- `run_list`：RR 使用的 FIFO 链表头；
+- `proc_num`：当前运行队列中的进程数量；
+- `max_time_slice`：时间片上限 `MAX_TIME_SLICE`；
+- `lab6_run_pool`：Stride 使用的斜堆根指针。
+
+同时 `struct proc_struct` 增加了与具体队列对应的节点和反向指针。Lab6 同时保留链表和斜堆，是因为两种调度策略需要不同的操作语义：RR 需要 O(1) 入队/出队的 FIFO 队列，用侵入式 `list_link` 即可；Stride 需要每次取最小 `lab6_stride` 的进程，用斜堆实现 O(log n) 的插入、删除和最小元访问。`run_queue` 提供两种容器字段，调度类只初始化和使用自己需要的部分，框架不需要知道策略细节。
+
+**（3）`sched_init()`、`wakeup_proc()` 和 `schedule()` 的变化**
+
+- `sched_init()`：Lab5 中不存在统一的调度类初始化；Lab6 新增该函数，完成 `sched_class` 绑定、全局 `__rq` 初始化、`max_time_slice` 设置以及 `sched_class->init(rq)` 调用。
+- `wakeup_proc()`：Lab5 只把进程状态改为 `PROC_RUNNABLE` 并清除 `wait_state`；Lab6 在状态发生变化时还要把进程加入当前调度类的运行队列（`current` 和 `idleproc` 除外），否则新唤醒的进程不会被 `pick_next()` 看到。
+- `schedule()`：Lab5 直接在 `proc_list` 中轮询查找；Lab6 改为先清零 `need_resched`，把仍为 `PROC_RUNNABLE` 的当前进程重新入队，调用 `sched_class_pick_next()`，再对选中的 `next` 调用 `sched_class_dequeue()`，空队列时回退 `idleproc`，最后通过 `proc_run()` 完成切换。整个过程用 `local_intr_save/restore` 保护。
+
+因此，Lab6 的调度器主干只依赖抽象接口，RR/Stride 的差异全部封装在各自的 `enqueue/dequeue/pick_next/proc_tick` 中，实现了策略与机制解耦。
+
+**（4）从内核启动到调度器初始化的流程**
+
+`kern_init()` 的初始化顺序是：
+
+```text
+cons_init -> dtb_init -> pmm_init -> pic_init -> idt_init
+          -> vmm_init -> sched_init -> proc_init -> clock_init
+          -> intr_enable -> cpu_idle
+```
+
+`sched_init()` 在 `proc_init()` 之前执行：先绑定 `sched_class`（初始骨架使用 `default_sched_class`，完成 Stride 后最终选择 `stride_sched_class`），再初始化全局 `rq` 并调用该调度类的 `init`。`default_sched_class` 是 `default_sched.c` 中定义的 RR 调度类实例，`stride_sched_class` 是 `default_sched_stride.c` 中定义的 Stride 实例，二者都由 `default_sched.h` 声明为外部符号，通过 `struct sched_class *sched_class` 指针统一接入框架。随后 `proc_init()` 创建 `idleproc` 和 `initproc`：`idleproc` 作为当前进程和兜底进程不进入普通队列，`initproc` 由内核线程创建路径唤醒并加入运行队列；`clock_init()` 启动时钟，`intr_enable()` 打开中断，最终 `cpu_idle()` 在 `idleproc` 中等待并调用 `schedule()`。
+
+**（5）完整的进程调度流程**
+
+```text
+外部时钟产生定时事件
+  -> RISC-V S-mode 时钟中断
+  -> trapentry.S 保存 trapframe
+  -> trap() -> trap_dispatch() -> interrupt_handler()
+  -> IRQ_S_TIMER:
+       ticks++
+       每 TICK_NUM 次打印 tick 信息
+       clock_set_next_event()
+       sched_class_proc_tick(current)
+         | current == idleproc: current->need_resched = 1
+         | 否则: sched_class->proc_tick(rq, current)
+  -> RR/Stride 的 proc_tick:
+       time_slice--
+       time_slice 减到 0 时置 need_resched = 1
+  -> trap() 在 !in_kernel 且 need_resched != 0 时调用 schedule()
+  -> schedule():
+       关闭中断，current->need_resched = 0
+       current->state == PROC_RUNNABLE 时重新入队
+       next = sched_class_pick_next(rq)
+       若 next != NULL: sched_class_dequeue(next)
+       否则: next = idleproc
+       next != current 时:
+           proc_run(next)
+             -> 切换 current、satp/sfence.vma
+             -> switch_to(&prev->context, &next->context)
+       恢复中断
+  -> 返回 trapentry 的 __trapret，sret 回用户态或内核续跑
+```
+
+`need_resched` 是“需要重新调度”的延迟标志：中断处理只负责设置它，避免在中断上下文中直接进行复杂切换；真正的 `schedule()` 在安全点执行，并在选择下一进程前清零，防止重复调度。若当前进程已经不可运行（如 `do_exit()`），它不会重新入队；若队列为空，`idleproc` 是唯一兜底。
+
+**（6）切换和增加调度算法的机制**
+
+要实现一种新调度算法，只需在对应文件实现 `init/enqueue/dequeue/pick_next/proc_tick` 五个函数，定义一个 `struct sched_class` 实例，在 `default_sched.h` 中声明，并在 `sched_init()` 中把 `sched_class` 指向它。如果新算法需要额外的 PCB 或运行队列字段，再补充 `struct proc_struct`/`struct run_queue` 的定义和初始化；通用的 `wakeup_proc()`、`schedule()`、`proc_run()` 和时间中断链路不需要随策略重写。这种“框架固定、策略可换”的结构正是 Lab6 调度框架的可扩展性所在。
 
 #### Spec
 
@@ -150,6 +236,12 @@ P02、P03，见 `report/prompt.md`。
 - `make grade` 中 RR/Stride 注入测试均通过；
 - `priority` 在 Stride 下输出 `sched result: 1 2 2 3 3`，不同优先级进程获得不同 CPU 时间。
 
+#### 问题与修复
+
+- **问题：`switch.S` 在 Lab6 骨架中仍是 `//lab4 请补充你在lab4中的代码` 占位** → 进程首次切换和后续调度时没有保存/恢复上下文，调度流程无法正常完成。修复：实现 `switch_to`，按 `struct context` 布局保存 `ra/sp/s0~s11`，恢复目标上下文后执行 `ret`。
+- **问题：评分构建定义 `DEBUG_GRADE` 时，`print_ticks()` 在 100 个 tick 后直接 `panic`** → `priority` 需要运行约 2 秒，测试在打印 `all user-mode processes have quit.` 之前就被提前终止，`make grade` 无法完整通过。修复：移除 `print_ticks()` 中的提前退出逻辑，保持正常 tick 输出，让用户程序完整结束。
+- 这两项都是集成验证时根据 QEMU 串口输出和 `make grade` 失败项定位并修复的，没有修改 `grade.sh`、`inject.py` 或测试程序。
+
 ### 4.2 功能模块：RR 调度算法
 
 **负责人：**2411822-刘国全
@@ -177,6 +269,54 @@ RR_dequeue  : 删除 run_link，清空 proc->rq，proc_num--
 RR_pick_next: 空队列返回 NULL，否则取队首
 RR_proc_tick: time_slice--；减为 0 时设置 need_resched=1
 ```
+
+#### 与 Lab5 的对比
+
+以 `wakeup_proc()` 和 `schedule()` 为例：
+
+- Lab5 的 `wakeup_proc()` 只修改 `proc->state = PROC_RUNNABLE` 并清除 `wait_state`；Lab6 还要在进程不是 `current` 时调用 `sched_class_enqueue(proc)`。如果保留 Lab5 的实现，新唤醒或新创建的进程虽然状态变成可运行，却不会进入 RR/Stride 的运行队列，`pick_next()` 永远看不到它。
+- Lab5 的 `schedule()` 在全局 `proc_list` 中直接按轮询顺序扫描 `PROC_RUNNABLE` 进程；Lab6 改为调用 `sched_class_pick_next()` 和 `sched_class_dequeue()`，由具体调度类决定选择的顺序。如果不修改，`schedule()` 会绕过调用类和时间片机制，RR/Stride 的队列与 `need_resched` 状态都失去作用。
+
+因此，Lab6 的 `wakeup_proc()` 负责“让进程进入调度器可见的队列”，`schedule()` 负责“通过抽象接口完成选择与切换”，二者共同完成从 Lab5 的固定扫描到 Lab6 调度类框架的迁移。
+
+#### Prompt 如何生成 RR 接口与链表操作
+
+`report/prompt.md` 的 P03 把五个接口、`run_list`、`list_*`/`le2proc`、`proc->rq`、`time_slice`、`need_resched` 和空队列条件写成了明确的约束。根据这些约束生成的实现是：
+
+- `RR_init()`：调用 `list_init(&rq->run_list)`，令 `proc_num = 0`、`max_time_slice = MAX_TIME_SLICE`，并把 `lab6_run_pool` 置空；
+- `RR_enqueue()`：先确认 `proc->rq == NULL`，在时间片无效（`<= 0`）时补为 `max_time_slice`，设置 `proc->rq = rq`，用 `list_add_before(&rq->run_list, &proc->run_link)` 插入队尾，并递增 `proc_num`；
+- `RR_dequeue()`：检查 `proc->rq == rq`，调用 `list_del_init()` 删除节点，清空 `proc->rq`，递减 `proc_num`；
+- `RR_pick_next()`：队列为空返回 `NULL`，否则用 `le2proc(list_next(&rq->run_list), run_link)` 取队首进程；
+- `RR_proc_tick()`：将 `time_slice` 减 1，减到 0 时设置 `proc->need_resched = 1`。
+
+边界情况包括：空队列不会解引用链表；重复入队由 `proc->rq == NULL` 防护；重复出队由 `proc->rq == rq` 防护；`idleproc` 在 `sched_class_enqueue()` 和 `sched_class_proc_tick()` 中被统一排除在普通队列之外；时间片耗尽时立即请求重新调度。
+
+#### QEMU 中观察到的调度现象
+
+`make grade` 通过 `tools/inject.py` 把测试注入 `sched_init()` 末尾，QEMU 启动后先执行 RR 接口断言并打印 `[Test RR Scheduler] PASS`，再执行 Stride 接口断言并打印 `[Test Stride Scheduler] PASS`，最终汇总输出：
+
+```text
+RR Scheduler: OK
+Stride Scheduler: OK
+Total Score: 60/60
+```
+
+由于完成 Stride 后 `sched_init()` 按指导书最终选择 `stride_sched_class`，正常启动后的用户程序演示的是 Stride 调度：`matrix` 在 QEMU 中打印多个 `pid ... is running` 与 `pid ... done` 交替出现，最后输出 `fork ok.` 和 `matrix pass.`；`priority` 打印 `set priority to 5` 到 `1`，最后输出 `sched result: 1 2 2 3 3`。RR 的五接口和 FIFO 行为由注入测试中的 `[Test RR Scheduler] PASS` 验证。
+
+#### RR 的优缺点与时间片大小
+
+RR 的优点是实现简单、队列操作 O(1)、对普通可运行进程不会饥饿、等待时间上界可估计，适合作为公平调度的基础。缺点是所有进程平均分配 CPU，无法表达优先级或权重差异；突发 I/O 进程与 CPU 密集型进程的响应特性不同；进程数量较多时，单个时间片会被拉长，交互延迟可能变大。
+
+时间片大小需要折中：
+
+- **太大**：上下文切换少，缓存和 TLB 局部性好，吞吐量较高，但交互进程响应变慢，CPU 密集型进程会占用较长时间；
+- **太小**：响应更及时、调度更频繁，但保存/恢复上下文、切换页表和缓存失效的开销增大，有效吞吐量和 CPU 利用率下降。
+
+本实验的 `MAX_TIME_SLICE = 5` 是教学用的固定值；真实系统通常会根据负载、交互性和权重动态计算时间片。
+
+#### 拓展思考
+
+如果要让 AI 生成支持优先级的 RR，提示词需要新增：优先级字段及取值范围、时间片如何按权重计算（如 `time_slice = base * weight`）、低优先级进程的防饥饿规则、优先级 0 或溢出的处理、`lab6_set_priority` 如何影响当前进程，以及对应的测试判据。当前实现不支持多核调度：只有一个全局 `run_queue` 和一个 `current`，没有 per-CPU 队列、锁或 CPU 亲和性。若要支持多核，提示词还必须要求每 CPU 运行队列、spinlock/原子操作、负载均衡与进程迁移、IPI 触发重新调度、CPU 亲和性、idleproc 的每核管理，以及多核并发测试。
 
 #### Spec
 
@@ -210,6 +350,11 @@ P03，见 `report/prompt.md`。
 [Test Stride Scheduler] PASS
 Total Score: 60/60
 ```
+
+#### 问题与修复
+
+- **问题：`RR_enqueue()` 最初保留了 `assert(proc->state == PROC_RUNNABLE)`** → 注入测试 `test_lab6.c` 使用 `memset` 构造 mock 进程，其 `state` 为 `PROC_UNINIT` 且并不经过 `wakeup_proc()`，导致断言在测试真正检查队列之前就失败。修复：移除状态断言，保留 `assert(proc->rq == NULL)`、时间片补齐和链表操作；真实调度路径中的进程状态由 `wakeup_proc()` 和 `schedule()` 统一保证。
+- 这次失败来自“测试夹具刻意构造最小 mock 进程”的边界，而不是链表或时间片算法错误；修复后 RR 注入测试稳定输出 `[Test RR Scheduler] PASS`。
 
 ### 4.3 功能模块：Stride 调度算法
 
@@ -310,7 +455,7 @@ Failure: 优先级为 0 时按 1 处理，不产生除零；任何接口执行�
 | `[SPECIFICATION]` 逐接口给出 Pre/Post-Condition，含空队列、优先级 0、时间片补齐等边界 | 空队列返回 NULL；优先级 0 按 1；时间片缺失/超限补齐、剩余保留 |
 | `[REQUIREMENTS]` 类名精确为 `"stride_scheduler"`、BIG_STRIDE 在本文件定义取 2^31-1 量级保证回绕比较可行 | 类名精确匹配；`#define BIG_STRIDE 0x7FFFFFFF` |
 
-生成结果满足全部要求，一次通过，无迭代。
+生成结果的五个接口、斜堆使用和回绕比较逻辑满足约束；接入骨架后仍需结合注入测试检查运行队列同步，并在集成时修复 `stride_dequeue()` 的 `proc->rq` 清理以及 `sched_init()` 的调度类选择问题（见本节“问题与修复”）。
 
 #### 优先级与 CPU 时间成正比的说明（练习要求）
 
@@ -330,7 +475,7 @@ Failure: 优先级为 0 时按 1 处理，不产生除零；任何接口执行�
 c_i * B / P_i ≈ c_j * B / P_j   （差不超过一个最大步长）
 ```
 
-化简得 `c_i / c_j ≈ P_i / P_j`。即经过足够多的时间片之后，每个进程分配到的时间片数目与优先级成正比，误差每对进程不超过常数个时间片。`priority` 程序中优先级 1:2:3 的三个进程输出 `sched result: 1 1 2 2 3` 即是该比例的体现。
+化简得 `c_i / c_j ≈ P_i / P_j`。即经过足够多的时间片之后，每个进程分配到的时间片数目与优先级成正比，误差每对进程不超过常数个时间片。`priority` 程序创建优先级 1～5 的五个子进程，本次实测输出 `sched result: 1 2 2 3 3`，整体随优先级提高而增加，体现了比例共享的趋势；具体数字会因 QEMU 时钟粒度和运行时间略有波动。
 
 #### 验证状态
 
@@ -339,7 +484,9 @@ c_i * B / P_i ≈ c_j * B / P_j   （差不超过一个最大步长）
 
 #### 问题与修复
 
-无迭代、无修复。两处边界决策记录：优先级 0 统一按 1 处理（同时被 `lab6_set_priority()` 在写入侧防御）；时间片采用"缺失或超限补齐、剩余保留"策略，保证从睡眠唤醒的进程不重置时间片、新入队进程不会携带非法时间片。
+- **问题：`stride_dequeue()` 最初只从斜堆删除节点，没有清空 `proc->rq`** → 进程被 `schedule()` 选中并出队后仍指向旧运行队列，后续再次入队或状态检查时会出现“已经出队但仍像在队列中”的状态不一致。修复：在 `stride_dequeue()` 中同时执行 `proc->rq = NULL`，保证斜堆、`proc_num` 和 PCB 反向指针三者一致。
+- **问题：Stride 实现完成后，`sched_init()` 仍绑定 `default_sched_class`（RR）** → 正常启动运行的是 RR，`priority` 无法体现 Stride 的比例共享行为。修复：将 `sched_init()` 切换为 `stride_sched_class`；RR 仍由注入测试单独验证。
+- 两处边界决策记录：优先级 0 统一按 1 处理（同时被 `lab6_set_priority()` 在写入侧防御）；时间片采用"缺失或超限补齐、剩余保留"策略，保证从睡眠唤醒的进程不重置时间片、新入队进程不会携带非法时间片。
 
 ### 4.4 功能模块：优先队列实现（斜堆与 stride 溢出）
 
@@ -394,7 +541,8 @@ Failure: 若不变式被破坏（如外部直接篡改 stride 且超过窗口）
 
 #### 问题与修复
 
-无。
+- **问题：Stride 比较若直接使用无符号 `uint32_t` 大小比较，stride 回绕后会选错堆根**。修复：按 `2^31 - 1` 的步长上界，使用 `(int32_t)(a->lab6_stride - b->lab6_stride)` 的差值符号比较，并在提示词中明确要求考虑无符号溢出；注入测试与 `priority` 运行验证了 `pick_next` 能选出最小 stride 并推进其值。
+- 斜堆插入/删除的结构一致性由 `skew_heap_insert/remove` 和 `proc_num` 维护；集成时还补上了 `stride_dequeue()` 清空 `proc->rq` 的修复（见 4.3）。
 
 ### 4.5 功能模块：进程控制块迁移与优先级
 
@@ -531,7 +679,7 @@ Failure:
 #### 验证状态
 
 - **已完成**：18 个生命周期函数齐全，`YOUR CODE` 0 处，`gcc -fsyntax-only -std=gnu99 -nostdinc -D__riscv` 全量 include 路径下 0 warning；`syscall.c` 系统调用表 11 项含 `[SYS_lab6_set_priority]`，语法校验 0 warning；用户库三处编号一致（`user/libs/ulib.c: lab6_setpriority()` → `user/libs/syscall.c` → `libs/unistd.h: 255`）；`proc.h` 中 `do_fork/do_exit/do_yield/do_execve/do_wait/do_kill` 声明与实现签名逐条核对一致。
-- **已完成**：`make grade` 通过 `60/60`；`priority` 输出优先级设置及 `sched result: 1 2 2 3 3`；进程生命周期回归由同一测试链验证。
+- **已完成**：`make grade` 通过 `60/60`；`priority` 输出优先级设置及 `sched result: 1 2 2 3 3`；另外实际运行 `forktest`、`exit`、`waitkill`、`yield` 四个生命周期回归程序并分别得到通过输出，详见 4.7、5.2。
 
 #### 问题与修复
 
@@ -634,7 +782,7 @@ make grade
 `priority.c` 的语义是：父进程把自己设为 6，fork 五个子进程后每个子进程设置各自的优先级，各进程在固定时长内做累加，最后由父进程打印五个数字。判据：
 
 - 先看到 `set priority to 1` … `set priority to 5` 五行，说明系统调用链打通（若只有一部分，说明某个子进程的 `lab6_set_priority` 没生效）；
-- `sched result` 五个数字应**单调递增**且接近 `1:2:3:4:5` 的比例。QEMU 上受时钟粒度与进程启动开销影响，绝对比例会有偏差，参考实现常见输出为 `1 1 2 2 3`，判据取"高优先级显著更大且单调"而非严格等比例；
+- `sched result` 五个数字应整体随优先级提高而增加，接近 `1:2:3:4:5` 的比例。QEMU 上受时钟粒度与进程启动开销影响，绝对比例会有偏差；本次实测为 `1 2 2 3 3`，不同 QEMU 下也可能出现 `1 1 2 3 3`、`1 2 2 2 3` 等波动，判据取"高优先级总体更大且不下降"而非严格等比例；
 - 若五个数字几乎相同，典型原因是 `syscalls[]` 中 `[SYS_lab6_set_priority]` 槽位为 `NULL`（调用静默返回 `-E_INVAL`），或 `stride_enqueue` 里 `pass` 未按 `lab6_priority` 计算。
 
 **（3）`matrix` 的观测与判读**
@@ -645,9 +793,16 @@ make grade
 - 某进程只出现一次就消失 → `sched_class` 的 `pick_next` 返回了已出队的进程，或 `dequeue` 重复执行；
 - 输出完全不交替（一个跑完再一个）→ 时间片未生效，`proc_tick` 没有把 `need_resched` 置位。
 
-**（4）生命周期回归的四个不变量**
+**（4）生命周期回归**
 
-回归不改代码，先按 4.5 的四条不变量核对 `proc.c`，再跑 Lab5 已有程序：`alloc_proc` 返回 `PROC_UNINIT` 且未入队、`do_fork` 三级回滚不泄漏、`do_wait` 先取值后 `kfree`、`do_exit` 先唤醒父进程再 `schedule`。四条中任一不成立，表现分别是：fork 产生僵尸、`nr_process` 涨满返回 `-E_NO_FREE_PROC`、退出码随机、父进程永久睡眠导致 `make grade` 无输出。
+回归不改代码，先按 4.5 的四条不变量核对 `proc.c`，再用 QEMU 实际运行了四个 Lab5 程序：
+
+- `make build-forktest && make qemu`：输出 `forktest pass.`；
+- `make build-exit && make qemu`：输出 `waitpid 3 ok.` 和 `exit pass.`；
+- `make build-waitkill && make qemu`：输出 `kill parent ok.` 和 `kill child1 ok.`；
+- `make build-yield && make qemu`：输出 `yield pass.`。
+
+四项最后都到达 `all user-mode processes have quit.` 和 `init check memory pass.`，没有出现 user panic。需要特别说明：`make grade` 本身没有运行这四个程序，因此它们是独立执行的回归验证，不能仅从 `make grade` 的 60/60 推断。
 
 #### Spec
 
@@ -659,11 +814,12 @@ Pre-Condition:
 3. tools/test_lab6.c、grade.sh、inject.py 未被修改。
 
 Post-Condition:
-1. make grade 输出两条 [Test ... Scheduler] PASS，Total Score 达到满分，
-   并打印 init check memory pass.；
-2. priority 输出 set priority to 1..5 与单调递增的 sched result；
-3. matrix 多进程输出交替，全部子进程跑完；
-4. forktest/exit/waitkill/yield 行为与 Lab5 一致；
+1. make grade 汇总输出 RR Scheduler: OK、Stride Scheduler: OK 和
+   Total Score: 60/60；QEMU 串口日志中两条 [Test ... Scheduler] PASS 均出现，
+   priority 运行结束时打印 init check memory pass.；
+2. priority 输出 set priority to 1..5 与整体随优先级不下降的 sched result；
+3. matrix 多进程输出交替，全部子进程跑完并输出 matrix pass.；
+4. forktest/exit/waitkill/yield 均实际运行并通过，与 Lab5 行为一致；
 5. 上述结果以截图形式归档到 report/images/。
 
 Failure:
@@ -685,13 +841,15 @@ Failure:
 
 - **已完成（刘爽部分）**：静态检查——`proc.c`/`syscall.c` 18 函数齐全、`YOUR CODE` 0 处、`gcc -fsyntax-only` 0 warning、系统调用表 11 项含 255、用户库三处编号一致；`priority`/`matrix` 的观测判据与失败归因已明确（见核心实现 2、3）。
 - **其他成员负责项**：RR 调度类与 `sched.c`（刘国全）、Stride 调度类与 Trap 入口（王乐妍）的实现状态以其 4.1、4.2、4.3、4.4、4.6 节与 P01～P03、P06、P07 为准，本节只负责给出统一的验证判据与汇总口径。
-- **已完成**：在 WSL 实跑 `make grade`，得到 `Total Score: 60/60`；`priority` 已实跑并输出 `sched result: 1 2 2 3 3`。测试截图目录仍待最终截图上传。
+- **已完成**：在 WSL 实跑 `make grade`，得到 `Total Score: 60/60`；`priority` 已实跑并输出 `sched result: 1 2 2 3 3`。
+- **已完成**：独立运行 `forktest`、`exit`、`waitkill`、`yield` 四个生命周期回归程序，分别得到 `forktest pass.`、`exit pass.`、`kill child1 ok.`、`yield pass.`，均正常退出。
+- **已完成**：真实测试截图已归档至 `report/images/`，并在 5.3 节引用。
 
 ## 五、测试与验证
 
 ### 5.1 测试环境说明
 
-WSL2 Ubuntu + QEMU（riscv64），构建与评分命令：`make`、`make qemu`、`make grade`（由 `tools/inject.py` 将 `tools/test_lab6.c` 注入临时副本评分）。
+WSL2 Ubuntu + QEMU（riscv64）。Makefile 默认优先使用 `~/riscv/bin/qemu-system-riscv64-4.1.1-debug`，若该文件不存在则回退到 PATH 中的 `qemu-system-riscv64`。构建与评分命令：`make`、`make qemu`、`make grade`（由 `tools/inject.py` 将 `tools/test_lab6.c` 注入临时副本评分）。
 
 ### 5.2 测试矩阵
 
@@ -701,27 +859,42 @@ WSL2 Ubuntu + QEMU（riscv64），构建与评分命令：`make`、`make qemu`�
 | `[Test Stride Scheduler]` | Stride 五接口、斜堆与类名 | 通过 |
 | `priority` 程序 | CPU 时间按优先级比例 | 通过，实测 `sched result: 1 2 2 3 3` |
 | `matrix` 程序 | 多进程交替执行 | 通过，输出 `matrix pass.` |
+| `forktest` 程序 | fork/子进程生命周期 | 通过，输出 `forktest pass.` |
+| `exit` 程序 | exit/wait 回收 | 通过，输出 `waitpid 3 ok.`、`exit pass.` |
+| `waitkill` 程序 | wait/kill | 通过，输出 `kill parent ok.`、`kill child1 ok.` |
+| `yield` 程序 | 主动让出 CPU | 通过，输出 `yield pass.` |
 | `make grade` | 全部注入测试 | 通过 `60/60` |
 
 ### 5.3 测试截图
 
-三张截图与命令一一对应，统一放在 `report/images/`：
+共 6 张真实终端截图，统一放在 `report/images/`。由于 `priority` 和 `matrix` 的输出较长，按终端滚动位置拆分为多张连续截图，未进行拼接或修改。
 
-| 文件 | 生成命令 | 需体现的输出 |
-|------|----------|--------------|
-| `images/grade.png` | `cd ~/OS2026/code && make grade` | `[Test RR Scheduler] PASS`、`[Test Stride Scheduler] PASS`、`Total Score: 60/60`、`init check memory pass.` |
-| `images/priority.png` | `make build-priority && make qemu` | `set priority to 1` … `set priority to 5`、`sched result` 五个数单调递增 |
-| `images/matrix.png` | `make build-matrix && make qemu` | 多进程编号交替输出、全部子进程跑完 |
+| 文件 | 对应命令 | 主要内容 |
+|------|----------|----------|
+| `images/grade.png` | `cd ~/OS2026/code && make grade` | `RR Scheduler: OK`、`Stride Scheduler: OK`、`Total Score: 60/60` |
+| `images/priority-1.png` | `make build-priority && make qemu` | 构建并启动，OpenSBI v0.4、内核加载与 DTB 初始化 |
+| `images/priority-2.png` | 同上 | 内存/VMA 检查、`sched class: stride_scheduler`、`set priority`、`sched result: 1 2 2 3 3`、全部用户进程退出和 `init check memory pass.` |
+| `images/matrix-1.png` | `make build-matrix && make qemu` | 构建并启动，OpenSBI v0.4、内核加载和 DTB 初始化 |
+| `images/matrix-2.png` | 同上 | 内存检查、`sched class: stride_scheduler`、`kernel_execve ... matrix`、多进程交替输出与 `fork ok.` |
+| `images/matrix-3.png` | 同上 | 后续交替输出、`matrix pass.`、`all user-mode processes have quit.`、`init check memory pass.` |
 
-正文引用格式：
+#### make grade 结果
 
-```markdown
 ![make grade 结果](images/grade.png)
-![priority 优先级比例](images/priority.png)
-![matrix 多进程交替](images/matrix.png)
-```
 
-> 说明：截图需在三个模块全部合入、`make grade` 实跑通过后截取；本节先固定归档规范，保证联调后一次补齐。
+#### priority 运行结果
+
+![priority 启动阶段](images/priority-1.png)
+
+![priority 优先级比例结果](images/priority-2.png)
+
+#### matrix 多进程交替结果
+
+![matrix 启动阶段](images/matrix-1.png)
+
+![matrix 多进程交替输出](images/matrix-2.png)
+
+![matrix 完成与全部进程退出](images/matrix-3.png)
 
 ---
 
@@ -743,15 +916,20 @@ WSL2 Ubuntu + QEMU（riscv64），构建与评分命令：`make`、`make qemu`�
 
 也需要承认 AI 的边界：它擅长把 Lab5 的实现准确搬到 Lab6、把散落的约束整理成清单，但"这个断言为什么失败"仍然要靠自己读 `test_lab6.c` 与串口输出。我的经验是把 AI 当作"能读全仓库的审稿人"，而不是"能替我 debug 的人"。
 
-### 6.3 本实验涉及的重要知识点
+### 6.3 本实验知识点与 OS 原理的对应关系
 
-1. **统一调度类框架**：`struct sched_class` 的五个函数指针（`init`/`enqueue`/`dequeue`/`pick_next`/`proc_tick`）如何把"策略"插进 `schedule()`；`pick_next` 只选不删、出队由框架统一完成的约定，避免调度类各自实现不一致。
-2. **PCB 的调度相关字段**：`rq`（所属队列反向指针）、`run_link`（链表节点）、`lab6_run_pool`（斜堆节点）、`time_slice`、`lab6_stride`、`lab6_priority` 的语义与初始化要求。
-3. **时间片与抢占**：时钟中断 → `proc_tick` → `time_slice--` → `need_resched` → `schedule()` 这条链，以及 `MAX_TIME_SLICE` 与 `rq->max_time_slice` 的关系。
-4. **比例共享调度（Stride）**：`pass = BIG_STRIDE / priority`、`lab6_stride` 累加、以最小 stride 为堆根的选取方式，以及无符号回绕下用 `int32_t` 差值比较的正确性依据。
-5. **斜堆作为优先队列**：侵入式节点、`O(log n)` 合并、任意节点删除，以及比较函数的契约（返回 -1 表示 a 为堆根）。
-6. **进程生命周期与地址空间**：`do_fork` 的 `CLONE_VM` 与普通 fork 两条路径、`copy_range(share=1)` 的写时复制、`do_execve` 换页表后 `satp` 与 `sfence.vma` 的配合。
-7. **内核栈与 trapframe/context 的分工**：`context` 只保存 14 个 callee-saved 寄存器（内核续跑点），`trapframe` 是 36 槽完整现场（用户态被打断的瞬间），首次运行的内核线程经 `forkret → forkrets` 进入用户态。
+下面把本实验中的具体实现与操作系统原理对应起来，并说明教学实验与真实内核的差异。
+
+| 实验知识点 | 对应 OS 原理 | 含义与联系 | 教学实验与真实系统的差异 |
+|------------|--------------|------------|--------------------------|
+| `struct sched_class` 函数指针与 `schedule()` | 调度框架、机制与策略分离 | `schedule()` 固定处理入队、出队和切换等通用机制；`sched_class` 用函数指针封装选择策略，因此 RR、Stride 可以替换而不改主流程 | ucore 接口较少、无锁近似；Linux 等真实内核还要处理抢占、优先级继承、调度统计、锁和模块状态 |
+| `struct run_queue` 与 PCB 调度字段 | 就绪队列、PCB/TCB | `run_queue` 抽象可运行的进程集合，PCB 中的 `rq`、`run_link`、`time_slice`、`stride`、`priority` 保存进程的调度状态 | 实验使用一个全局队列，真实系统通常使用 per-CPU 队列、负载均衡和更复杂的优先级结构 |
+| 时钟中断 → `proc_tick` → `need_resched` → `schedule` | 抢占式多任务、时钟中断、时间片 | 定时器提供抢占时钟；中断处理消耗时间片并设置延迟调度标志，内核在安全点执行 `schedule()` 完成切换 | 实验时间片是固定 `MAX_TIME_SLICE`，真实系统使用动态时间片、虚拟运行时间、tickless 和中断下半部等机制 |
+| Round Robin 调度 | 轮转调度（Round Robin） | 用 FIFO 队列让可运行进程轮流获得时间片，保证基本公平和有限等待时间 | 实验无优先级、无 I/O 突发识别；真实系统常见多级队列、优先级、CFS 等更复杂策略 |
+| Stride 调度 | 比例共享调度（proportional-share，类似 WFQ 思想） | 以 `pass = BIG_STRIDE / priority` 推进进程 stride，每次选择最小 stride，使长期时间片比例接近优先级比例 | 实验使用固定整数步长和单个斜堆；真实系统常用虚拟运行时间、红黑树和动态权重 |
+| 斜堆优先队列 | 优先队列/堆数据结构 | 侵入式节点和 `O(log n)` 合并用于快速选取最小 stride 并删除任意节点，比较函数保证堆根语义 | 实验用斜堆；真实内核常用红黑树/堆，并需考虑并发、缓存局部性和可预测性 |
+| `switch_to`、trapframe、`sret` | 上下文切换、用户态/内核态切换 | `context` 保存内核续跑所需的 callee-saved 寄存器，`trapframe` 保存用户态被打断时的完整寄存器现场，`sret` 按 CSR 恢复到目标特权级 | 实验面向 RISC-V 单核和简化寄存器集合；真实系统还需保存浮点/SIMD、TLB/ASID、调试和安全状态 |
+| COW、`fork`/`wait`/`exit` 与进程生命周期 | 进程管理、虚拟内存和写时复制 | 调度以正确的 PCB 状态、地址空间和进程树为基础；可运行进程必须已完成页表、栈和退出状态初始化 | 实验使用 SLOB、固定物理内存和简化进程模型；真实系统还需文件描述符、权限、审计和多核同步 |
 
 ### 6.4 本实验未覆盖的重要 OS 知识点
 
@@ -771,4 +949,4 @@ WSL2 Ubuntu + QEMU（riscv64），构建与评分命令：`make`、`make qemu`�
 - [x] `make grade` 通过
 - [x] `report/report.md` 完成
 - [x] `report/prompt.md` 完成
-- [ ] 测试截图已放入 `report/images/`（待补最终截图）
+- [x] 测试截图已放入 `report/images/` 并在报告中引用

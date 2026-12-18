@@ -84,6 +84,7 @@ void wakeup_proc(struct proc_struct *proc)
     local_intr_restore(intr_flag);
 }
 
+//lab4 2411822 补充 schedule 实现
 // schedule - select the next runnable process through the current scheduling class.
 void
 schedule(void)

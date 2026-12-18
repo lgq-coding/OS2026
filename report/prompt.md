@@ -11,7 +11,7 @@
 | P05 | 刘爽 | `lab6_set_priority` 与 `SYS_lab6_set_priority` 系统调用链 | 已完成，联调通过 |
 | P06 | 王乐妍 | Stride 调度类（斜堆运行队列、溢出处理） | 已完成，联调通过 |
 | P07 | 王乐妍 | Lab5 Trap 入口迁移（`trapentry.S`） | 已完成，联调通过 |
-| P08 | 全员 | 最终集成验证与报告整理 | 已完成，make grade 60/60；截图待补 |
+| P08 | 全员 | 最终集成验证与报告整理 | 已完成，make grade 60/60；截图已归档 |
 
 ---
 
@@ -532,7 +532,8 @@ trap 类型判断与兜底全部由 trap.c 负责，trapentry.S 不做任何 cau
 [PROMPT]
 整合当前 lab6 分支：恢复 switch_to，检查 alloc_proc 调度字段，实现
 RR/Stride 调度类，确保 sched_init 使用 stride_sched_class，保留
-sched_class_proc_tick，运行 make、make grade、priority 和 matrix；
+sched_class_proc_tick，运行 make、make grade、priority 和 matrix，
+并独立运行 forktest、exit、waitkill、yield 做生命周期回归；
 根据真实结果更新报告、Prompt 和提交检查项。不得修改评分脚本或测试逻辑。
 
 [RELY]
@@ -545,6 +546,7 @@ sched_class_proc_tick，运行 make、make grade、priority 和 matrix；
 - make grade 通过
 - RR/Stride 注入测试通过
 - priority 输出体现不同优先级
+- forktest/exit/waitkill/yield 生命周期回归通过
 - 报告结论与真实运行结果一致
 
 [SPECIFICATION]
@@ -552,8 +554,10 @@ Pre-Condition:
   前序依赖和三个调度模块均已合入。
 
 Post-Condition:
-  make grade 输出 60/60；
+  make grade 汇总输出 RR Scheduler: OK、Stride Scheduler: OK 和
+  Total Score: 60/60；
   priority 输出 set priority 与 sched result；
+  forktest/exit/waitkill/yield 均实际运行通过；
   report 和 prompt 无待填写占位。
 
 Failure:
@@ -562,14 +566,14 @@ Failure:
 
 ### 结果
 
-已实际执行 `make grade` 得到：
+已实际执行 `make grade`，QEMU 注入测试输出 `[Test RR Scheduler] PASS` 和 `[Test Stride Scheduler] PASS`，终端汇总为：
 
 ```text
-[Test RR Scheduler] PASS
-[Test Stride Scheduler] PASS
+RR Scheduler: OK
+Stride Scheduler: OK
 Total Score: 60/60
 ```
 
-`priority` 实跑输出 `sched result: 1 2 2 3 3`，`matrix` 实跑输出 `matrix pass.`，满足优先级调度和多进程交替执行目标。报告中的代码实现和 Prompt 已同步更新；最终截图仍需从实际终端保存到 `report/images/`。
+`priority` 实跑输出 `sched result: 1 2 2 3 3`，`matrix` 实跑输出 `matrix pass.`，满足优先级调度和多进程交替执行目标。另行运行 `forktest`、`exit`、`waitkill`、`yield`，分别输出 `forktest pass.`、`exit pass.`、`kill child1 ok.`、`yield pass.`，均在 `all user-mode processes have quit.` / `init check memory pass.` 正常结束。报告中的代码实现和 Prompt 已同步更新；真实测试截图已归档到 `report/images/`，并在报告 5.3 节引用。
 
 ---
