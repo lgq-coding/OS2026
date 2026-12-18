@@ -240,7 +240,7 @@ Failure：
 
 ### 结果
 
-`proc.c` 迁移为 1002 行，18 个生命周期函数齐全，`YOUR CODE` 残留 0 处并全部替换为学号 `2411350`；Lab5 的 `exit_code`/`wait_state`/`cptr`/`yptr`/`optr` 与 Lab6 的 6 个调度字段同在 `alloc_proc` 中初始化。`gcc -fsyntax-only -std=gnu99 -nostdinc -D__riscv -D__riscv_xlen=64` 在完整 include 路径下 0 warning。后续实际联调得到 `make grade` 60/60、`priority` 的 `sched result: 1 2 2 3 3` 与 `matrix pass.`，详见 4.5 与 5.2。
+`proc.c` 迁移为 1004 行，18 个生命周期函数齐全，`YOUR CODE` 残留 0 处并全部替换为学号 `2411350`；Lab5 的 `exit_code`/`wait_state`/`cptr`/`yptr`/`optr` 与 Lab6 的 6 个基础调度字段同在 `alloc_proc` 中初始化，Challenge 1 另初始化 `sched_burst`/`sched_remaining`。`gcc -fsyntax-only -std=gnu99 -nostdinc -D__riscv -D__riscv_xlen=64` 在完整 include 路径下 0 warning。后续实际联调得到 `make grade` 60/60、`priority` 的 `sched result: 1 2 2 3 3` 与 `matrix pass.`，详见 4.5 与 5.2。
 
 ---
 

@@ -119,6 +119,7 @@ schedule
 - `schedule()`：关中断后清理 `need_resched`，将仍为 `PROC_RUNNABLE` 的当前进程重新入队，使用 `sched_class_pick_next()` 选择并出队，空队列回退 `idleproc`，最后通过 `proc_run()` 切换；
 - `proc_run()`：切换 `current`、`satp` 并执行 `switch_to()`；
 - `switch.S`：保存 `ra/sp/s0~s11`，恢复目标上下文，最后恢复 `sp` 并 `ret`。
+- `interrupt_handler()`：在原来的中断分发基础上，`IRQ_S_TIMER` 分支递增 `ticks`、每 `TICK_NUM` 次调用 `print_ticks()`、执行 `clock_set_next_event()`，并在 `current != NULL` 时调用 `sched_class_proc_tick(current)`；其他中断原因的处理分支保留。
 
 #### 调度器框架分析（任务三）
 
@@ -211,19 +212,25 @@ cons_init -> dtb_init -> pmm_init -> pic_init -> idt_init
 ```text
 Pre-Condition:
   sched_init() 已初始化 rq 和 sched_class；
-  current 和 idleproc 有效；调度类和 run_queue 指针非空。
+  current 和 idleproc 有效；调度类和 run_queue 指针非空；
+  idt_init() 已设置 stvec，clock_init() 已配置下一次时钟事件，
+  current 在时钟中断时可能为 NULL。
 
 Post-Condition:
   当前可运行进程在调度前正确入队；
   next 从运行队列取出；
   可运行进程存在时不切换到 idleproc；
   next 与 current 不同时通过 proc_run/switch_to 切换；
-  调度过程保持中断关闭直到返回。
+  调度过程保持中断关闭直到返回；
+  IRQ_S_TIMER 处理中 ticks 递增、时钟重新装载，并在 current 非空时调用
+  sched_class_proc_tick(current)；其他中断分支保持原有行为。
 
 Failure:
   空队列不能解引用 NULL，必须回退到 idleproc；
   当前进程不可运行时不能重新入队；
-  不能在调度过程中打开中断或破坏 run_queue 状态。
+  不能在调度过程中打开中断或破坏 run_queue 状态；
+  timer 分支不能遗漏 clock_set_next_event()，也不能在 interrupt_handler()
+  内直接写死 RR 或 Stride 的调度逻辑。
 ```
 
 #### 使用的 Prompt
@@ -264,7 +271,7 @@ RR_proc_tick
 
 ```text
 RR_init     : run_list 初始化、proc_num 清零、max_time_slice=MAX_TIME_SLICE
-RR_enqueue  : 时间片不足时补为 max_time_slice，插入队尾，记录 rq/proc_num
+RR_enqueue  : 时间片无效（<=0 或 >max_time_slice）时补为 max_time_slice，插入队尾，记录 rq/proc_num
 RR_dequeue  : 删除 run_link，清空 proc->rq，proc_num--
 RR_pick_next: 空队列返回 NULL，否则取队首
 RR_proc_tick: time_slice--；减为 0 时设置 need_resched=1
@@ -284,7 +291,7 @@ RR_proc_tick: time_slice--；减为 0 时设置 need_resched=1
 `report/prompt.md` 的 P03 把五个接口、`run_list`、`list_*`/`le2proc`、`proc->rq`、`time_slice`、`need_resched` 和空队列条件写成了明确的约束。根据这些约束生成的实现是：
 
 - `RR_init()`：调用 `list_init(&rq->run_list)`，令 `proc_num = 0`、`max_time_slice = MAX_TIME_SLICE`，并把 `lab6_run_pool` 置空；
-- `RR_enqueue()`：先确认 `proc->rq == NULL`，在时间片无效（`<= 0`）时补为 `max_time_slice`，设置 `proc->rq = rq`，用 `list_add_before(&rq->run_list, &proc->run_link)` 插入队尾，并递增 `proc_num`；
+- `RR_enqueue()`：先确认 `proc->rq == NULL`，在时间片无效（`<= 0` 或 `> max_time_slice`）时补为 `max_time_slice`，设置 `proc->rq = rq`，用 `list_add_before(&rq->run_list, &proc->run_link)` 插入队尾，并递增 `proc_num`；
 - `RR_dequeue()`：检查 `proc->rq == rq`，调用 `list_del_init()` 删除节点，清空 `proc->rq`，递减 `proc_num`；
 - `RR_pick_next()`：队列为空返回 `NULL`，否则用 `le2proc(list_next(&rq->run_list), run_link)` 取队首进程；
 - `RR_proc_tick()`：将 `time_slice` 减 1，减到 0 时设置 `proc->need_resched = 1`。
@@ -553,10 +560,10 @@ Failure: 若不变式被破坏（如外部直接篡改 stride 且超过窗口）
 Lab6 骨架中的 `kern/process/proc.c` 只保留了 `set_proc_name`、`set_links`、`get_pid`、`find_proc`、`setup_kstack`、`setup_pgdir` 等辅助函数（约 300 行），进程生命周期的主干被整体清空。本模块完成三件事：
 
 1. **进程生命周期回填**：把 Lab5 中已验证的 18 个函数迁回 Lab6 骨架——`alloc_proc`、`kernel_thread`、`do_fork`、`copy_mm`、`copy_thread`、`proc_init`、`init_main`、`user_main`、`kernel_execve`、`do_execve`、`load_icode`、`do_wait`、`do_exit`、`do_yield`、`do_kill`、`cpu_idle`、`proc_run`、`lab6_set_priority`。
-2. **PCB 调度字段补齐**：在 `alloc_proc()` 的 `//lab6 function1-1` 标记处补 6 个调度相关字段，使 PCB 一诞生就处于"可被调度类接纳"的确定状态，同时保留 Lab5 的 `exit_code` / `wait_state` / `cptr` / `yptr` / `optr`。
+2. **PCB 调度字段补齐**：在 `alloc_proc()` 的 `//lab6 function1-1` 标记处补 6 个 Lab6 基础调度字段（`rq`、`run_link`、`time_slice`、`lab6_run_pool`、`lab6_stride`、`lab6_priority`），Challenge 1 另初始化 `sched_burst`/`sched_remaining`，使 PCB 一诞生就处于"可被调度类接纳"的确定状态，同时保留 Lab5 的 `exit_code` / `wait_state` / `cptr` / `yptr` / `optr`。
 3. **优先级链路打通**：`lab6_set_priority()` → `SYS_lab6_set_priority`（编号 255）→ 用户库，把 `lab6_priority` 从用户态写入内核 PCB，使 Stride 的权重真正生效。
 
-迁移后 `proc.c` 为 1002 行，`YOUR CODE` 全部替换为学号 `2411350`；`syscall.c` 为 130 行，系统调用表 11 项（含 255）。
+迁移后 `proc.c` 为 1004 行，`YOUR CODE` 全部替换为学号 `2411350`；`syscall.c` 为 130 行，系统调用表 11 项（含 255）。
 
 优先级之所以必须打通到 PCB，是因为 Stride 的核心公式是 `pass = BIG_STRIDE / lab6_priority`：优先级越大，进程每次被调度后 `lab6_stride` 增长越慢，在斜堆中越容易保持为最小元，被 `pick_next` 选中的次数就越多，最终 CPU 时间占比与优先级成正比。
 
@@ -654,7 +661,8 @@ Pre-Condition:
 Post-Condition:
 1. 18 个生命周期函数全部定义，签名与 proc.h 声明一致，YOUR CODE 全部
    替换为学号 2411350；
-2. alloc_proc 成功时 6 个调度字段为确定值且进程未入队；Lab5 的
+2. alloc_proc 成功时 6 个 Lab6 基础调度字段为确定值且进程未入队
+   （Challenge 1 另初始化 sched_burst/sched_remaining）；Lab5 的
    exit_code/wait_state/cptr/yptr/optr 保持初始化；
 3. do_fork 成功时子进程为 PROC_RUNNABLE 且已在 rq 中，首次调度后从
    do_fork 返回 0；do_execve 成功后 current->mm 与 satp 同步更新；
@@ -911,6 +919,31 @@ make qemu
 | Priority | 101 103 104 102 | 10.3 | 16.8 | 10.3 | 26 |
 
 QEMU 同时打印 `[Challenge1] PASS`，说明四个新增调度类和 RR/Stride 基线都完成了同一组作业的模拟。此外分别用 `LAB6_CHALLENGE_FIFO`、`LAB6_CHALLENGE_SJF`、`LAB6_CHALLENGE_SRTF`、`LAB6_CHALLENGE_PRIORITY` 构建并启动内核，均能正常启动、运行 `hello` 并以 `all user-mode processes have quit.` 结束，证明新的调度类已经可以在真实 ucore 启动路径中选择。
+
+#### Spec
+
+```text
+Pre-Condition:
+  默认 Stride 路径不变；struct proc_struct 已包含 sched_burst/sched_remaining
+  并在 alloc_proc() 中初始化；challenge_test 的模拟进程 pid 唯一；
+  每个调度类调用 init() 后运行队列为空，作业 burst > 0。
+
+Post-Condition:
+  FIFO/SJF/SRTF/Priority 均提供 init/enqueue/dequeue/pick_next/proc_tick
+  五个接口并通过 struct sched_class 接入框架；
+  默认构建仍使用 stride_sched_class，make grade 保持 60/60；
+  自测输出 [Challenge1] PASS、首次开始顺序和平均等待/周转/响应指标；
+  四个编译选择宏均能让对应调度类在真实 ucore 启动路径中运行。
+
+Failure:
+  空队列 pick_next 必须返回 NULL，不能解引用空节点；
+  不得重复 dequeue 或让 proc_num、rq、链表/斜堆节点不一致；
+  不得为通过测试而修改 grade.sh、inject.py 或伪造指标。
+```
+
+#### 使用的 Prompt
+
+见 `report/prompt.md` **P09**（Challenge 1 基本调度算法扩展与定量对比），其中记录了对四个调度类的接口、队列结构、burst 字段、测试指标和默认 Stride 不变性的完整约束。
 
 #### 结果分析与适用范围
 
