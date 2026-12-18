@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <assert.h>
 #include <default_sched.h>
+#include <challenge_sched.h>
 
 // the list of timer
 static list_entry_t timer_list;
@@ -52,13 +53,27 @@ void sched_init(void)
 {
     list_init(&timer_list);
 
+#if defined(LAB6_CHALLENGE_FIFO)
+    sched_class = &fifo_sched_class;
+#elif defined(LAB6_CHALLENGE_SJF)
+    sched_class = &sjf_sched_class;
+#elif defined(LAB6_CHALLENGE_SRTF)
+    sched_class = &srtf_sched_class;
+#elif defined(LAB6_CHALLENGE_PRIORITY)
+    sched_class = &priority_sched_class;
+#else
     sched_class = &stride_sched_class;
+#endif
 
     rq = &__rq;
     rq->max_time_slice = MAX_TIME_SLICE;
     sched_class->init(rq);
 
     cprintf("sched class: %s\n", sched_class->name);
+
+#ifdef LAB6_CHALLENGE_TEST
+    challenge_sched_test();
+#endif
 }
 
 void wakeup_proc(struct proc_struct *proc)

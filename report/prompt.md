@@ -12,6 +12,7 @@
 | P06 | 王乐妍 | Stride 调度类（斜堆运行队列、溢出处理） | 已完成，联调通过 |
 | P07 | 王乐妍 | Lab5 Trap 入口迁移（`trapentry.S`） | 已完成，联调通过 |
 | P08 | 全员 | 最终集成验证与报告整理 | 已完成，make grade 60/60；截图已归档 |
+| P09 | 刘国全 | Challenge 1：FIFO/SJF/SRTF/Priority 与定量对比 | 已完成，`[Challenge1] PASS` |
 
 ---
 
@@ -577,3 +578,78 @@ Total Score: 60/60
 `priority` 实跑输出 `sched result: 1 2 2 3 3`，`matrix` 实跑输出 `matrix pass.`，满足优先级调度和多进程交替执行目标。另行运行 `forktest`、`exit`、`waitkill`、`yield`，分别输出 `forktest pass.`、`exit pass.`、`kill child1 ok.`、`yield pass.`，均在 `all user-mode processes have quit.` / `init check memory pass.` 正常结束。报告中的代码实现和 Prompt 已同步更新；真实测试截图已归档到 `report/images/`，并在报告 5.3 节引用。
 
 ---
+
+## P09：Challenge 1 基本调度算法扩展与定量对比
+
+**负责人：**2411822-刘国全
+
+**使用目的：**在 Lab6 已有的调度类框架上实现 FIFO、SJF、SRTF 和 Priority 四种基本调度算法，并用同一组模拟作业定量比较平均等待时间、平均周转时间、响应时间和 makespan。
+
+### Prompt
+
+```text
+[PROMPT]
+在 Lab6 的 kern/schedule/challenge_sched.[ch] 中实现 FIFO、非抢占式 SJF、
+抢占式 SJF（SRTF）和非抢占式 Priority 四个 struct sched_class 调度类；
+不要改变默认 Stride 调度路径，也不要修改 grade.sh、inject.py 或测试程序。
+为 SJF/SRTF 在 struct proc_struct 中增加 sched_burst 和 sched_remaining
+字段，并在 alloc_proc() 中初始化。实现 challenge_sched_test()，使用同一
+组到达时间和 CPU burst 的模拟作业，直接调用各调度类的五个接口，输出
+首次开始顺序、avg_wait、avg_turn、avg_resp 和 makespan。
+
+[RELY]
+- kern/schedule/sched.h：struct sched_class、struct run_queue、MAX_TIME_SLICE
+- kern/schedule/default_sched.h：default_sched_class、stride_sched_class
+- kern/process/proc.h：struct proc_struct 和 le2proc
+- libs/list.h、libs/skew_heap.h
+- 现有 RR/Stride 调度类和 kern/schedule/sched.c 的调用契约
+
+[GUARANTEE]
+- FIFO 使用 run_list，按到达/入队顺序服务，非抢占
+- SJF 使用按 sched_burst 排序的斜堆，非抢占
+- SRTF 使用按 sched_remaining 排序的斜堆，在更短作业到达时请求重调度
+- Priority 使用按 lab6_priority 降序排列的斜堆，非抢占
+- 维持 proc->rq、proc_num、链表/斜堆节点的一致性
+- 不破坏默认 Stride 的 make grade 结果
+
+[SPECIFICATION]
+Pre-Condition:
+  proc.sched_burst > 0；sched_remaining 初始为 burst；
+  各调度类调用 init 后运行队列为空；进程 pid 唯一。
+
+Post-Condition:
+  所有作业均完成，输出 [Challenge1] PASS；
+  FIFO/SJF/SRTF/Priority 与 RR/Stride 都能输出完整的定量指标；
+  avg_wait = completion - arrival - burst，
+  avg_turn = completion - arrival，
+  avg_resp = first_start - arrival。
+
+Failure:
+  空队列 pick_next 返回 NULL；
+  不允许从错误队列 dequeue 或造成 proc_num 与节点数量不一致；
+  Challenge 1 失败时保留真实输出并修复，不能伪造指标。
+```
+
+### 结果
+
+执行：
+
+```bash
+cd ~/OS2026/code
+make clean
+make 'DEFS+=-DLAB6_CHALLENGE_TEST'
+make qemu
+```
+
+QEMU 输出 `[Challenge1] PASS`，实际指标为：
+
+```text
+RR:       order 101 102 103 104 | avg_wait=11.0 avg_turn=17.5 avg_resp=5.5 makespan=26
+Stride:   order 101 104 103 102 | avg_wait=11.5 avg_turn=18.0 avg_resp=6.0 makespan=26
+FIFO:     order 101 102 103 104 | avg_wait=8.8  avg_turn=15.3 avg_resp=8.8 makespan=26
+SJF:      order 101 102 104 103 | avg_wait=7.8  avg_turn=14.3 avg_resp=7.8 makespan=26
+SRTF:     order 101 102 104 103 | avg_wait=7.0  avg_turn=13.5 avg_resp=4.8 makespan=26
+Priority: order 101 103 104 102 | avg_wait=10.3 avg_turn=16.8 avg_resp=10.3 makespan=26
+```
+
+另外分别以 `LAB6_CHALLENGE_FIFO`、`LAB6_CHALLENGE_SJF`、`LAB6_CHALLENGE_SRTF`、`LAB6_CHALLENGE_PRIORITY` 构建内核，均能正常启动、运行 `hello` 并退出。Challenge 1 的实现和结果已写入报告 4.8 节；Challenge 2（CFS）不计成绩，本次不实现。

@@ -6,7 +6,7 @@
 |------|------|
 | **实验名称** | Lab6：进程调度 |
 | **小组成员** | 2411822-刘国全、2411350-刘爽、2413423-王乐妍 |
-| **完成日期** | 2026 年 12 月 14 日 |
+| **完成日期** | 2026 年 12 月 18 日 |
 
 ### 小组分工
 
@@ -845,6 +845,83 @@ Failure:
 - **已完成**：独立运行 `forktest`、`exit`、`waitkill`、`yield` 四个生命周期回归程序，分别得到 `forktest pass.`、`exit pass.`、`kill child1 ok.`、`yield pass.`，均正常退出。
 - **已完成**：真实测试截图已归档至 `report/images/`，并在 5.3 节引用。
 
+### 4.8 Challenge 1：其他基本调度算法与定量对比
+
+**负责人：**2411822-刘国全
+
+#### 功能说明
+
+Lab6 的基本要求已经实现 RR 和 Stride。Challenge 1 要求在此基础上尽可能实现更多基本调度算法，并用测试用例定量比较不同算法的差异。本实现新增了 `kern/schedule/challenge_sched.[ch]`，提供以下四个可接入 `struct sched_class` 框架的调度类：
+
+| 调度类 | 调度类别 | 队列结构 | 抢占行为 |
+|--------|----------|----------|----------|
+| `fifo_sched_class` | FIFO/FCFS | `run_list` 链表 | 非抢占，当前进程运行到主动让出或退出 |
+| `sjf_sched_class` | 非抢占式 SJF | `lab6_run_pool` 斜堆，按 `sched_burst` 排序 | 非抢占 |
+| `srtf_sched_class` | 抢占式 SJF（SRTF） | 斜堆，按 `sched_remaining` 排序 | 更短剩余时间的进程到达或时间片耗尽时请求重调度 |
+| `priority_sched_class` | 非抢占式优先级调度 | 斜堆，按 `lab6_priority` 降序排序 | 非抢占，高优先级进程等待当前进程让出 CPU |
+
+ucore 原 PCB 没有 CPU burst/剩余时间字段，因此 Challenge 1 在 `struct proc_struct` 中增加了两个仅供挑战使用的字段：`sched_burst`（估计总 CPU burst，单位为 tick）和 `sched_remaining`（剩余 burst）。两者都在 `alloc_proc()` 中初始化为 0；各调度类入队时将 0 规范化为 1，避免异常输入导致除零或排序不确定。默认 Stride 路径不使用这两个字段。
+
+`challenge_sched.c` 中的四个类通过同一个 `struct sched_class` 接口接入框架，因此默认 `sched_init()` 仍选择 `stride_sched_class`，不改变 `make grade` 的基本行为。要单独运行某个挑战调度器，可以在构建时指定编译宏：
+
+```text
+LAB6_CHALLENGE_FIFO      -> fifo_sched_class
+LAB6_CHALLENGE_SJF       -> sjf_sched_class
+LAB6_CHALLENGE_SRTF      -> srtf_sched_class
+LAB6_CHALLENGE_PRIORITY  -> priority_sched_class
+```
+
+#### 定量测试方法
+
+`challenge_test.c` 构造了四个到达时间错开的模拟作业，直接调用实际调度类的 `init/enqueue/dequeue/pick_next/proc_tick` 接口进行逐 tick 模拟。作业参数为：
+
+```text
+P101: arrival=0, burst=8, priority=1
+P102: arrival=1, burst=4, priority=2
+P103: arrival=2, burst=9, priority=5
+P104: arrival=3, burst=5, priority=4
+```
+
+指标定义如下：
+
+- `avg_wait`：`completion - arrival - burst`，进程在就绪队列中等待的总时间；
+- `avg_turn`：`completion - arrival`，周转时间；
+- `avg_resp`：第一次开始运行时间 `first_start - arrival`，响应时间；
+- `makespan`：从时刻 0 到最后一个作业完成的长度；
+- `order`：各作业第一次被选中的顺序。
+
+实测命令：
+
+```bash
+cd ~/OS2026/code
+make clean
+make 'DEFS+=-DLAB6_CHALLENGE_TEST'
+make qemu
+```
+
+在 QEMU 中实际得到的结果（tick）：
+
+| 调度器 | 首次开始顺序 | avg_wait | avg_turn | avg_resp | makespan |
+|--------|--------------|----------|----------|----------|----------|
+| RR | 101 102 103 104 | 11.0 | 17.5 | 5.5 | 26 |
+| Stride | 101 104 103 102 | 11.5 | 18.0 | 6.0 | 26 |
+| FIFO | 101 102 103 104 | 8.8 | 15.3 | 8.8 | 26 |
+| SJF | 101 102 104 103 | 7.8 | 14.3 | 7.8 | 26 |
+| SRTF | 101 102 104 103 | 7.0 | 13.5 | 4.8 | 26 |
+| Priority | 101 103 104 102 | 10.3 | 16.8 | 10.3 | 26 |
+
+QEMU 同时打印 `[Challenge1] PASS`，说明四个新增调度类和 RR/Stride 基线都完成了同一组作业的模拟。此外分别用 `LAB6_CHALLENGE_FIFO`、`LAB6_CHALLENGE_SJF`、`LAB6_CHALLENGE_SRTF`、`LAB6_CHALLENGE_PRIORITY` 构建并启动内核，均能正常启动、运行 `hello` 并以 `all user-mode processes have quit.` 结束，证明新的调度类已经可以在真实 ucore 启动路径中选择。
+
+#### 结果分析与适用范围
+
+- **FIFO/FCFS**：实现最简单，按到达顺序服务，适合批处理或对响应时间不敏感的场景；缺点是长作业在前面会产生“护航效应”，提高后续短作业的平均等待时间。
+- **SJF**：在已知 CPU burst 的条件下，非抢占 SJF 能降低平均等待时间；但必须预先知道或估计作业长度，长作业可能饥饿，在线系统中估计误差会影响效果。
+- **SRTF**：抢占式 SJF，在本组错开到达的负载中把 `avg_wait` 从 SJF 的 7.8 降到 7.0，把 `avg_resp` 从 7.8 降到 4.8，说明短作业到达后及时抢占可以改善响应；代价是更多上下文切换、需要维护剩余时间，并可能导致长作业饥饿。
+- **Priority**：让高优先级 P103 在 P101 完成后优先运行，符合重要性优先的目标；但低优先级 P102 的等待时间增加，若持续有高优先级作业到达会产生饥饿和优先级反转问题，实际系统需要老化或优先级继承。
+- **RR / Stride**：RR 通过时间片轮转让多个进程交替运行，Stride 按优先级比例分配长期 CPU 时间。在本组数据中它们的 `avg_resp` 低于 FIFO，但由于抢占和时间片切换，作业的等待/周转指标不一定优于 SJF/SRTF。这也说明调度算法没有唯一“最优”，取决于系统更重视交互响应、吞吐量、等待时间还是优先级公平。
+
+本实现中的 `sched_burst` 是已知 burst 的测试输入；如果用于真实系统，需要由历史运行时间预测、用户提示或作业状态提供估计，不能假设内核天然知道未来 CPU 需求。Challenge 2（CFS）属于不计成绩的选做扩展，需要虚拟运行时间、红黑树/调度实体、权重和睡眠唤醒等更完整的机制，本次不纳入基本提交。
+
 ## 五、测试与验证
 
 ### 5.1 测试环境说明
@@ -864,6 +941,7 @@ WSL2 Ubuntu + QEMU（riscv64）。Makefile 默认优先使用 `~/riscv/bin/qemu-
 | `waitkill` 程序 | wait/kill | 通过，输出 `kill parent ok.`、`kill child1 ok.` |
 | `yield` 程序 | 主动让出 CPU | 通过，输出 `yield pass.` |
 | `make grade` | 全部注入测试 | 通过 `60/60` |
+| Challenge 1 自测 | FIFO/SJF/SRTF/Priority 与 RR/Stride 基线 | 通过，输出 `[Challenge1] PASS` 和定量指标 |
 
 ### 5.3 测试截图
 
@@ -926,6 +1004,7 @@ WSL2 Ubuntu + QEMU（riscv64）。Makefile 默认优先使用 `~/riscv/bin/qemu-
 | `struct run_queue` 与 PCB 调度字段 | 就绪队列、PCB/TCB | `run_queue` 抽象可运行的进程集合，PCB 中的 `rq`、`run_link`、`time_slice`、`stride`、`priority` 保存进程的调度状态 | 实验使用一个全局队列，真实系统通常使用 per-CPU 队列、负载均衡和更复杂的优先级结构 |
 | 时钟中断 → `proc_tick` → `need_resched` → `schedule` | 抢占式多任务、时钟中断、时间片 | 定时器提供抢占时钟；中断处理消耗时间片并设置延迟调度标志，内核在安全点执行 `schedule()` 完成切换 | 实验时间片是固定 `MAX_TIME_SLICE`，真实系统使用动态时间片、虚拟运行时间、tickless 和中断下半部等机制 |
 | Round Robin 调度 | 轮转调度（Round Robin） | 用 FIFO 队列让可运行进程轮流获得时间片，保证基本公平和有限等待时间 | 实验无优先级、无 I/O 突发识别；真实系统常见多级队列、优先级、CFS 等更复杂策略 |
+| FIFO、SJF、SRTF、Priority 扩展 | FCFS、最短作业优先、抢占式最短剩余时间、优先级调度 | 用不同队列排序规则比较平均等待、平均周转和响应时间；SJF/SRTF 需要 burst/remaining 估计，Priority 依赖静态或动态优先级 | 真实系统不会假设内核知道未来 burst，需要历史预测、老化、优先级继承和多核锁保护 |
 | Stride 调度 | 比例共享调度（proportional-share，类似 WFQ 思想） | 以 `pass = BIG_STRIDE / priority` 推进进程 stride，每次选择最小 stride，使长期时间片比例接近优先级比例 | 实验使用固定整数步长和单个斜堆；真实系统常用虚拟运行时间、红黑树和动态权重 |
 | 斜堆优先队列 | 优先队列/堆数据结构 | 侵入式节点和 `O(log n)` 合并用于快速选取最小 stride 并删除任意节点，比较函数保证堆根语义 | 实验用斜堆；真实内核常用红黑树/堆，并需考虑并发、缓存局部性和可预测性 |
 | `switch_to`、trapframe、`sret` | 上下文切换、用户态/内核态切换 | `context` 保存内核续跑所需的 callee-saved 寄存器，`trapframe` 保存用户态被打断时的完整寄存器现场，`sret` 按 CSR 恢复到目标特权级 | 实验面向 RISC-V 单核和简化寄存器集合；真实系统还需保存浮点/SIMD、TLB/ASID、调试和安全状态 |
@@ -950,3 +1029,4 @@ WSL2 Ubuntu + QEMU（riscv64）。Makefile 默认优先使用 `~/riscv/bin/qemu-
 - [x] `report/report.md` 完成
 - [x] `report/prompt.md` 完成
 - [x] 测试截图已放入 `report/images/` 并在报告中引用
+- [x] Challenge 1：FIFO/SJF/SRTF/Priority 已实现并完成定量自测
