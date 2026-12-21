@@ -28,4 +28,31 @@ monitor_free (monitor_t * mtp, size_t num_cv) {
     kfree(mtp->cv);
 }
 
-//lab7 function1 YOUR CODE
+//lab7 function1 2411822
+
+// Wake up one waiter on a condition variable and transfer monitor ownership.
+void
+cond_signal(condvar_t *cvp) {
+    monitor_t *mtp = cvp->owner;
+    if (cvp->count > 0) {
+        mtp->next_count++;
+        up(&(cvp->sem));
+        down(&(mtp->next));
+        mtp->next_count--;
+    }
+}
+
+// Atomically leave the monitor, wait on the condition variable, and re-enter
+// the monitor after being signalled.
+void
+cond_wait(condvar_t *cvp) {
+    monitor_t *mtp = cvp->owner;
+    cvp->count++;
+    if (mtp->next_count > 0) {
+        up(&(mtp->next));
+    } else {
+        up(&(mtp->mutex));
+    }
+    down(&(cvp->sem));
+    cvp->count--;
+}
