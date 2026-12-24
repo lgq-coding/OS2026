@@ -136,7 +136,47 @@ struct proc_struct *philosopher_proc_condvar[N]; // N philosopher
 int state_condvar[N];                            // the philosopher's state: EATING, HUNGARY, THINKING  
 monitor_t mt, *mtp=&mt;                          // monitor
 
-//lab7 function2 YOUR CODE
+//lab7 function2 2411350 哲学家就餐（管程/条件变量版）
+// 进入/离开管程的互斥由 mtp->mutex 保证；条件变量 cv[i] 让拿不到叉子的
+// 哲学家阻塞在自己的信号量上，不忙等待。
+static void
+phi_test_condvar(int i) {
+    if (state_condvar[i] == HUNGRY
+            && state_condvar[LEFT] != EATING
+            && state_condvar[RIGHT] != EATING) {
+        state_condvar[i] = EATING;
+        // 条件满足，唤醒可能正阻塞在 cv[i] 上的哲学家；无人等待时 signal 为空操作。
+        cond_signal(&mtp->cv[i]);
+    }
+}
+
+static void
+phi_take_forks_condvar(int i) {
+    down(&(mtp->mutex));                 // 进入管程
+
+    state_condvar[i] = HUNGRY;
+    phi_test_condvar(i);
+    // 尚未获准进餐则在 cv[i] 上等待；cond_wait 内部会原子地释放 mutex，
+    // 被 signal 唤醒并重新获得 mutex 后才返回。
+    if (state_condvar[i] != EATING) {
+        cond_wait(&(mtp->cv[i]));
+    }
+
+    up(&(mtp->mutex));                   // 离开管程
+}
+
+static void
+phi_put_forks_condvar(int i) {
+    down(&(mtp->mutex));                 // 进入管程
+
+    state_condvar[i] = THINKING;
+    // 叉子放回后，依次尝试唤醒左、右邻居；phi_test_condvar 内部负责 signal。
+    phi_test_condvar(LEFT);
+    phi_test_condvar(RIGHT);
+
+    up(&(mtp->mutex));                   // 离开管程
+}
+
 
 //---------- philosophers using monitor (condition variable) ----------------------
 int philosopher_using_condvar(void * arg) { /* arg is the No. of philosopher 0~N-1*/
