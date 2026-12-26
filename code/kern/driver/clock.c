@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <riscv.h>
 
-volatile size_t ticks;
+volatile size_t ticks;          // 系统启动以来的时钟中断计数
 
 static inline uint64_t get_cycles(void)
 {
@@ -25,7 +25,7 @@ static inline uint64_t get_cycles(void)
 #endif
 }
 
-static uint64_t timebase = 100000;
+static uint64_t timebase = 100000; // 定时器周期间隔，决定 tick 频率
 
 /* *
  * clock_init - initialize 8253 clock to interrupt 100 times per second,

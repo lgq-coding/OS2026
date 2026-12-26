@@ -7,13 +7,16 @@
 #include <default_sched.h>
 #include <challenge_sched.h>
 
-// the list of timer
+// 系统睡眠/定时器队列：用于管理需要延时唤醒的进程
 static list_entry_t timer_list;
 
+// 当前选中的调度类，指向 RR、Stride 或 Challenge 调度器
 static struct sched_class *sched_class;
 
+// 指向下面唯一的全局运行队列 __rq
 static struct run_queue *rq;
 
+// 统一切入调度类的入队函数；idleproc 是兜底进程，不进入普通队列
 static inline void
 sched_class_enqueue(struct proc_struct *proc)
 {
@@ -23,18 +26,21 @@ sched_class_enqueue(struct proc_struct *proc)
     }
 }
 
+// 统一切入调度类的出队函数；调用者必须保证 proc 已在 rq 中
 static inline void
 sched_class_dequeue(struct proc_struct *proc)
 {
     sched_class->dequeue(rq, proc);
 }
 
+// 通过当前调度类选择下一个可运行进程，函数本身不负责出队
 static inline struct proc_struct *
 sched_class_pick_next(void)
 {
     return sched_class->pick_next(rq);
 }
 
+// 时钟 tick 的统一入口：idleproc 只设置 need_resched，普通进程交给调度类处理
 void sched_class_proc_tick(struct proc_struct *proc)
 {
     if (proc != idleproc)
@@ -47,12 +53,14 @@ void sched_class_proc_tick(struct proc_struct *proc)
     }
 }
 
+// 本实验只有一个 CPU，因此使用一个全局运行队列
 static struct run_queue __rq;
 
 void sched_init(void)
 {
     list_init(&timer_list);
 
+    // 默认提交版本使用 Stride；Challenge 构建时通过宏选择其他调度类
 #if defined(LAB6_CHALLENGE_FIFO)
     sched_class = &fifo_sched_class;
 #elif defined(LAB6_CHALLENGE_SJF)
@@ -86,6 +94,7 @@ void wakeup_proc(struct proc_struct *proc)
         {
             proc->state = PROC_RUNNABLE;
             proc->wait_state = 0;
+            // 只有状态真正发生变化时才入队；current 正在运行，不需要重复入队
             if (proc != current)
             {
                 sched_class_enqueue(proc);
@@ -104,8 +113,8 @@ void wakeup_proc(struct proc_struct *proc)
 void
 schedule(void)
 {
-    bool intr_flag;
-    struct proc_struct *next = NULL;
+    bool intr_flag;                 // 保存调度前的 SIE，恢复时使用
+    struct proc_struct *next = NULL; // 下一运行进程；空队列时回退 idleproc
 
     local_intr_save(intr_flag);
     {

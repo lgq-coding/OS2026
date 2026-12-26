@@ -5,7 +5,7 @@
 #include <list.h>
 #include <skew_heap.h>
 
-#define MAX_TIME_SLICE 5
+#define MAX_TIME_SLICE 5                 // 每个进程一次调度可运行的最大 tick 数
 
 struct proc_struct;
 
@@ -39,11 +39,10 @@ struct sched_class
 
 struct run_queue
 {
-    list_entry_t run_list;
-    unsigned int proc_num;
-    int max_time_slice;
-    // For lab6 only
-    skew_heap_entry_t *lab6_run_pool;
+    list_entry_t run_list;             // RR 使用的 FIFO 链表头
+    unsigned int proc_num;             // 当前运行队列中的进程数量
+    int max_time_slice;                // 时间片上限，入队时用于补齐/校验 time_slice
+    skew_heap_entry_t *lab6_run_pool;  // Stride 使用的斜堆根指针
 };
 
 void sched_init(void);

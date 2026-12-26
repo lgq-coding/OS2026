@@ -17,8 +17,9 @@
 #include <sync.h>
 #include <sbi.h>
 
-#define TICK_NUM 100
+#define TICK_NUM 100 // 每 100 个时钟 tick 输出一次统计信息
 
+/* 时钟中断统计输出，仅用于观察调度运行情况 */
 static void print_ticks()
 {
     cprintf("%d ticks\n", TICK_NUM);
@@ -107,6 +108,7 @@ extern struct mm_struct *check_mm_struct;
  * instead of relying on it being set. */
 void
 interrupt_handler(struct trapframe *tf) {
+    // 去掉 scause 的最高位中断标志，得到低位的异常/中断编号
     uintptr_t cause_code = tf->cause & (((uintptr_t)1 << 63) - 1);
 
     switch (cause_code) {

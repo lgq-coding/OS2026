@@ -7,23 +7,25 @@
 #include <default_sched.h>
 #include <challenge_sched.h>
 
-#define CHALLENGE_JOBS 4
+#define CHALLENGE_JOBS 4 // 统一对比负载中的作业数
 
+/* 一个测试作业的输入参数 */
 struct challenge_spec {
-    int pid;
-    int arrival;
-    int burst;
-    uint32_t priority;
+    int pid;             // 模拟进程 PID
+    int arrival;         // 到达时间
+    int burst;           // 预计/总 CPU burst（tick）
+    uint32_t priority;   // Stride/Priority 使用的优先级
 };
 
+/* 模拟过程中某个作业的运行状态和指标记录 */
 struct challenge_job {
-    struct proc_struct proc;
-    int arrival;
-    int burst;
-    int remaining;
-    int start;
-    int completion;
-    int state;
+    struct proc_struct proc; // 供调度类操作的 mock PCB
+    int arrival;              // 到达时间
+    int burst;                // 总 CPU burst
+    int remaining;            // 剩余 CPU burst
+    int start;                // 首次开始运行的 tick
+    int completion;           // 完成 tick
+    int state;                // JOB_NOT_ARRIVED / QUEUED / RUNNING / DONE
 };
 
 enum {
@@ -85,11 +87,11 @@ challenge_run(struct sched_class *cls, bool preemptive)
 {
     struct challenge_job jobs[CHALLENGE_JOBS];
     struct run_queue rq;
-    int order[CHALLENGE_JOBS];
+    int order[CHALLENGE_JOBS]; // 各作业首次开始运行的顺序
     int order_n = 0;
-    int current = -1;
-    int completed = 0;
-    int t = 0;
+    int current = -1;           // 当前运行作业下标，-1 表示需要重新选择
+    int completed = 0;          // 已完成作业数
+    int t = 0;                  // 当前模拟时刻（tick）
 
     challenge_reset(jobs);
     memset(&rq, 0, sizeof(rq));

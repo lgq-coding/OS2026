@@ -59,14 +59,14 @@ struct proc_struct
     int exit_code;                          // exit code (be sent to parent proc)
     uint32_t wait_state;                    // waiting state
     struct proc_struct *cptr, *yptr, *optr; // relations between processes
-    struct run_queue *rq;                   // running queue contains Process
-    list_entry_t run_link;                  // the entry linked in run queue
-    int time_slice;                         // time slice for occupying the CPU
-    skew_heap_entry_t lab6_run_pool;        // For lab6 only: the entry in the run pool
-    uint32_t lab6_stride;                   // For lab6 only: the current stride of the process
-    uint32_t lab6_priority;                 // For lab6 only: the priority of process, set by lab6_set_priority(uint32_t)
-    uint32_t sched_burst;                   // For lab6 challenge 1 only: estimated CPU burst in ticks
-    uint32_t sched_remaining;               // For lab6 challenge 1 only: remaining CPU burst in ticks
+    struct run_queue *rq;                   // 当前所属运行队列；未入队时为 NULL
+    list_entry_t run_link;                  // RR 调度器使用的运行队列链表节点
+    int time_slice;                         // 当前剩余时间片（单位：tick）
+    skew_heap_entry_t lab6_run_pool;        // Stride 调度器使用的斜堆节点
+    uint32_t lab6_stride;                   // Stride 累计行程，越小越优先
+    uint32_t lab6_priority;                 // Stride/Priority 优先级，默认 1，越大 CPU 时间越多
+    uint32_t sched_burst;                   // Challenge 1：预计总 CPU burst（tick）
+    uint32_t sched_remaining;               // Challenge 1：剩余 CPU burst（tick）
 };
 
 #define PF_EXITING 0x00000001 // getting shutdown
@@ -77,6 +77,7 @@ struct proc_struct
 #define le2proc(le, member) \
     to_struct((le), struct proc_struct, member)
 
+// idleproc：调度兜底进程；initproc：1 号进程；current：当前运行进程
 extern struct proc_struct *idleproc, *initproc, *current;
 
 void proc_init(void);

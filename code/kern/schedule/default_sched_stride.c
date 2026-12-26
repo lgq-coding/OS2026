@@ -7,7 +7,7 @@
 
 //lab6 function3 2413423
 
-#define BIG_STRIDE 0x7FFFFFFF
+#define BIG_STRIDE 0x7FFFFFFF // stride 步长基数；2^31 以内便于用有符号差值处理回绕
 
 /*
  * stride 比较函数：返回 -1 表示 a 应作为堆根（lab6_stride 最小/最落后）。
@@ -29,6 +29,7 @@ proc_stride_comp_f(void *a, void *b) {
     return -1;
 }
 
+/* 初始化 Stride 运行队列：堆根为空，进程计数清零 */
 static void
 stride_init(struct run_queue *rq) {
     rq->lab6_run_pool = NULL;
@@ -43,7 +44,7 @@ stride_init(struct run_queue *rq) {
 static void
 stride_enqueue(struct run_queue *rq, struct proc_struct *proc) {
     rq->lab6_run_pool = skew_heap_insert(rq->lab6_run_pool, &(proc->lab6_run_pool), proc_stride_comp_f);
-    proc->rq = rq;
+    proc->rq = rq; // 记录进程属于当前 Stride 运行队列
     if (proc->time_slice <= 0 || proc->time_slice > rq->max_time_slice) {
         proc->time_slice = rq->max_time_slice;
     }
@@ -53,7 +54,7 @@ stride_enqueue(struct run_queue *rq, struct proc_struct *proc) {
 static void
 stride_dequeue(struct run_queue *rq, struct proc_struct *proc) {
     rq->lab6_run_pool = skew_heap_remove(rq->lab6_run_pool, &(proc->lab6_run_pool), proc_stride_comp_f);
-    proc->rq = NULL;
+    proc->rq = NULL; // 出队后清除 PCB 中的所属队列指针
     rq->proc_num --;
 }
 
@@ -70,12 +71,13 @@ stride_pick_next(struct run_queue *rq) {
         return NULL;
     }
     proc = le2proc(rq->lab6_run_pool, lab6_run_pool);
+    // 优先级越大，pass 越小，进程越容易保持较小 stride；0 按 1 防止除零
     uint32_t priority = (proc->lab6_priority == 0) ? 1 : proc->lab6_priority;
     proc->lab6_stride += BIG_STRIDE / priority;
     return proc;
 }
 
-/* 消耗一个时间片；耗尽时置 need_resched 请求重新调度。 */
+/* 消耗一个时间片；耗尽时置 need_resched 请求重新调度 */
 static void
 stride_proc_tick(struct run_queue *rq, struct proc_struct *proc) {
     if (proc->time_slice > 0) {

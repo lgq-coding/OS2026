@@ -9,10 +9,16 @@
  * Challenge 1: additional basic scheduling policies.
  *
  * The normal Lab6 path still selects stride_sched_class in sched_init().
- * These classes can be selected by the optional Challenge 1 build or tested
+ * These classes can be selected by Challenge 1 build macros or tested
  * directly by challenge_sched_test().
  */
 
+/*
+ * 为 Challenge 调度类规范化进程字段：
+ * - sched_burst：测试给出的预计总 CPU burst；
+ * - sched_remaining：当前剩余 burst，用于 SRTF；
+ * - time_slice：只有抢占式类才需要维护时间片。
+ */
 static void
 challenge_prepare_proc(struct run_queue *rq, struct proc_struct *proc,
                        bool preemptive)
@@ -45,8 +51,8 @@ fifo_enqueue(struct run_queue *rq, struct proc_struct *proc)
 {
     assert(proc->rq == NULL);
     challenge_prepare_proc(rq, proc, 0);
-    proc->rq = rq;
-    list_add_before(&rq->run_list, &proc->run_link);
+    proc->rq = rq;                                  // 记录进程所属的 FIFO 队列
+    list_add_before(&rq->run_list, &proc->run_link); // 插入队尾
     rq->proc_num++;
 }
 
@@ -89,6 +95,7 @@ struct sched_class fifo_sched_class = {
 
 /* ---------------- SJF (non-preemptive) ---------------- */
 
+/* SJF 比较器：sched_burst 较小的进程作为斜堆根（返回 -1 时 a 优先） */
 static int
 sjf_comp(void *a, void *b)
 {
@@ -124,7 +131,8 @@ sjf_enqueue(struct run_queue *rq, struct proc_struct *proc)
 {
     assert(proc->rq == NULL);
     challenge_prepare_proc(rq, proc, 0);
-    proc->rq = rq;
+    proc->rq = rq; // 记录进程所属的 SJF 队列
+    // 按预计 sched_burst 排序，堆根为最短作业
     rq->lab6_run_pool = skew_heap_insert(rq->lab6_run_pool,
                                          &proc->lab6_run_pool, sjf_comp);
     rq->proc_num++;
@@ -170,6 +178,7 @@ struct sched_class sjf_sched_class = {
 
 /* ---------------- SRTF (preemptive SJF) ---------------- */
 
+/* SRTF 比较器：sched_remaining 较小的进程作为斜堆根 */
 static int
 srtf_comp(void *a, void *b)
 {
@@ -240,6 +249,7 @@ srtf_proc_tick(struct run_queue *rq, struct proc_struct *proc)
         proc->time_slice--;
     }
 
+    // 当前进程时间片耗尽，或队列中存在剩余时间更短的作业时请求抢占
     bool need = (proc->time_slice == 0);
     if (rq->lab6_run_pool != NULL) {
         struct proc_struct *shortest =
@@ -264,6 +274,7 @@ struct sched_class srtf_sched_class = {
 
 /* ---------------- Priority (non-preemptive) ---------------- */
 
+/* Priority 比较器：lab6_priority 较大者作为斜堆根 */
 static int
 priority_comp(void *a, void *b)
 {
@@ -302,7 +313,7 @@ priority_enqueue(struct run_queue *rq, struct proc_struct *proc)
     if (proc->lab6_priority == 0) {
         proc->lab6_priority = 1;
     }
-    proc->rq = rq;
+    proc->rq = rq; // 记录进程所属的 Priority 队列
     rq->lab6_run_pool = skew_heap_insert(rq->lab6_run_pool,
                                          &proc->lab6_run_pool, priority_comp);
     rq->proc_num++;
