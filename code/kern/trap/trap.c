@@ -99,6 +99,63 @@ extern struct mm_struct *check_mm_struct;
 void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
 
 // LAB5:填写你在lab5中实现的代码
+// lab7 2413423 恢复中断与异常处理
+
+void
+interrupt_handler(struct trapframe *tf)
+{
+    uintptr_t cause_code = tf->cause & (((uintptr_t)1 << 63) - 1);
+
+    switch (cause_code)
+    {
+    case IRQ_S_TIMER:
+        ticks++;
+        clock_set_next_event();
+        run_timer_list();
+        break;
+
+    case IRQ_S_SOFT:
+        cprintf("Supervisor software interrupt\n");
+        break;
+
+    default:
+        cprintf("Unknown interrupt: cause %d\n", (int)cause_code);
+        print_trapframe(tf);
+        break;
+    }
+}
+
+void
+exception_handler(struct trapframe *tf)
+{
+    switch (tf->cause)
+    {
+    case CAUSE_USER_ECALL:
+        tf->epc += 4;
+        syscall();
+        break;
+
+    case CAUSE_FETCH_PAGE_FAULT:
+    case CAUSE_LOAD_PAGE_FAULT:
+    case CAUSE_STORE_PAGE_FAULT:
+        if (current != NULL && current->mm != NULL &&
+            do_pgfault(current->mm, tf->cause, tf->tval) == 0)
+        {
+            break;
+        }
+        if (current != NULL && !trap_in_kernel(tf))
+        {
+            current->flags |= PF_EXITING;
+            do_exit(-E_KILLED);
+        }
+        print_trapframe(tf);
+        break;
+
+    default:
+        print_trapframe(tf);
+        break;
+    }
+}
 
 static inline void trap_dispatch(struct trapframe *tf)
 {
