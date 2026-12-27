@@ -103,7 +103,7 @@ _save_context:
     .macro RESTORE_ALL
     LOCAL _restore_context
 
-    #lab5:填写你在lab5中实现的代码
+    #lab5 2413423 恢复 RESTORE_ALL
     #lab5 2413423 恢复 trapframe：按 SPP 区分返回 U 态或 S 态
     LOAD s1, 32*REGBYTES(sp)
     LOAD s2, 33*REGBYTES(sp)
@@ -127,7 +127,7 @@ _restore_context:
 __alltraps:
     SAVE_ALL
 
-    #lab3:填写你在lab3中实现的代码
+    #lab3 2413423 恢复 __alltraps
     #lab3 2413423 将 trapframe 基址作为参数调用 trap
     mv a0, sp
     jal trap

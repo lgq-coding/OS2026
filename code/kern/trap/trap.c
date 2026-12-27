@@ -95,10 +95,10 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-// lab3:填写你在lab3中实现的代码
+// lab3 function2 2413423 恢复中断与异常处理
 void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
 
-// LAB5:填写你在lab5中实现的代码
+// lab5 function1 2413423 恢复异常处理
 // lab7 2413423 恢复中断与异常处理
 
 void

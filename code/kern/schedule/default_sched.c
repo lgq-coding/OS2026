@@ -4,7 +4,6 @@
 #include <assert.h>
 #include <default_sched.h>
 
-//lab6 请补充你在lab6中的代码
 //lab6 function2 2413423
 
 static void

@@ -75,7 +75,7 @@ wakeup_proc(struct proc_struct *proc) {
     local_intr_restore(intr_flag);
 }
 
-// LAB4:填写你在lab4中实现的代码
+// lab4 2413423 恢复 schedule()
 // lab7 2413423 恢复 schedule()
 void
 schedule(void) {

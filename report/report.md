@@ -6,21 +6,29 @@
 |------|------|
 | **实验名称** | Lab7：同步互斥 |
 | **小组成员** | 2411822-刘国全、2411350-刘爽、2413423-王乐妍 |
-| **完成日期** | 2026-11-17 |
+| **完成日期** | 2026 年 12 月 27 日 |
 
 ### 小组分工
 
 | 成员 | 负责的练习/模块 |
 |------|----------------|
-| 刘国全 | 待补充 |
-| 刘爽 | 待补充 |
-| 王乐妍 | 调度器与 Trap 依赖恢复（`schedule()`、RR/Stride 调度类、中断与异常处理、`trapentry.S`）；Challenge 1 死锁与重入探测（`deadlock.c/.h` 与同步路径插桩）；死锁与唤醒关系分析；集成测试、`sleep`/`sleepkill` 回归与测试记录 |
+| 刘国全 | Lab2/Lab4/Lab5 内存依赖恢复（PMM/VMM/COW）；`monitor.c` 的条件变量 `cond_wait/cond_signal`；Challenge 2 简化 RCU；最终集成与报告合并 |
+| 刘爽 | Lab4/Lab5/Lab6 进程、系统调用和 `switch.S` 依赖恢复；`check_sync.c` 的哲学家管程函数；同步互斥测试支持 |
+| 王乐妍 | Lab4/Lab6 调度器与 Trap 依赖恢复；Challenge 1 死锁与重入探测（`deadlock.c/.h` 与同步路径插桩）；`sleep`/`sleepkill` 回归和整体验证 |
 
 ---
 
 ## 一、实验目的
 
-（待补充）
+本实验在 Lab6 进程调度基础上加入内核同步互斥机制，目标是：
+
+1. 理解并验证信号量、等待队列、禁用中断、定时器和调度器之间的关系；
+2. 在已有管程框架上实现条件变量 `cond_wait()` / `cond_signal()`；
+3. 使用管程和条件变量解决哲学家就餐问题，验证相邻哲学家不会同时进餐；
+4. 理解并分析线程阻塞、唤醒、重新入队和 `schedule()` 之间的完整调用链；
+5. 完成 Challenge 1 的死锁与重入/多进程临界区探测；
+6. 完成 Challenge 2 的简化 RCU 机制，包括读侧临界区、宽限期和延迟回调回收；
+7. 通过 `make grade`、`sleep`、`sleepkill` 和 Challenge 自测验证实现。
 
 ---
 
@@ -40,8 +48,8 @@
 
 | 成员 | AI 编程工具 | 底层模型 | 配置 |
 |------|------------|---------|------|
-| 刘国全 | 待填写 | 待填写 | 待填写 |
-| 刘爽 | 待填写 | 待填写 | 待填写 |
+| 刘国全 | Codex（VS Code/终端 Agent） | DeepSeek Flash | 推理强度 high |
+| 刘爽 | 豆包（Doubao）桌面版 | 云端大模型 | 长上下文对话，用于代码审阅、迁移比对与报告整理 |
 | 王乐妍 | Claude Code | DeepSeek Flash | 推理强度 high |
 
 ---
@@ -50,11 +58,41 @@
 
 ### 3.1 本章逻辑主线
 
-（待补充）
+Lab7 在 Lab2～Lab6 的进程、虚拟内存、调度和 Trap 机制之上，按“同步基础原语 -> 管程 -> 经典同步问题”的顺序实现同步互斥：
+
+```text
+恢复 Lab2～Lab6 依赖
+  -> 信号量和等待队列
+  -> 管程 mutex / next / next_count
+  -> 条件变量 cond_wait / cond_signal
+  -> 哲学家就餐（信号量版和管程版）
+  -> 死锁与重入检测（Challenge 1）
+  -> 简化 RCU（Challenge 2）
+  -> make grade / sleep / sleepkill 验证
+```
+
+核心执行链是：
+
+```text
+哲学家线程
+  -> monitor / condvar
+  -> semaphore_t
+  -> wait_queue_t / wait_t
+  -> 进程睡眠
+  -> schedule / switch_to
+  -> up / wakeup_proc
+  -> 重新进入就绪队列
+```
 
 ### 3.2 功能的逐步实现
 
-（待补充）
+1. **恢复前序依赖**：补齐 PMM、VMA/COW、进程生命周期、`switch_to()`、系统调用、调度器、Trap 和时钟中断，使内核能够启动并运行内核线程。
+2. **理解并保留同步框架**：`sem_init/up/down/try_down` 管理许可计数和等待队列；`wait_current_set/wakeup_wait` 负责睡眠、入队和唤醒；`add_timer/del_timer/run_timer_list` 负责定时睡眠。
+3. **实现条件变量**：在 `monitor.c` 中实现 `cond_wait()` 和 `cond_signal()`，正确处理 Hoare 管程的 `mutex`、`next`、`next_count` 和 `cv->count`。
+4. **实现哲学家就餐**：在 `check_sync.c` 中实现 `phi_test_condvar()`、`phi_take_forks_condvar()` 和 `phi_put_forks_condvar()`，只在左右邻居都未进餐时进入 `EATING`，无法进餐时等待条件变量。
+5. **Challenge 1**：实现 `deadlock.c/.h`，对互斥信号量持有者、等待边和管程 owner 进行观测，检测循环等待、重入和多进程进入临界区，自测输出 `[Challenge1] PASS`。
+6. **Challenge 2**：实现 `rcu.c/.h`，支持读侧临界区计数、`synchronize_rcu()` 宽限期、`call_rcu()`/`rcu_barrier()` 延迟回调和指针发布/读取宏。
+7. **集成验证**：运行 `make grade` 得到 100/100，运行 `sleep`/`sleepkill` 回归，并在普通启动中确认 `[Challenge1] PASS`、`[RCU] PASS` 和 `hello pass.`。
 
 ---
 
@@ -62,15 +100,218 @@
 
 ### 4.1 功能模块：信号量机制
 
-（待补充）
+**负责人：**2411350-刘爽
+
+#### 功能说明
+
+信号量是 Lab7 的底层同步原语。`semaphore_t` 用 `value` 表示当前可用许可数量，用 `wait_queue_t` 保存因资源不足而睡眠的线程；`down()` 对应 P 操作（申请资源），`up()` 对应 V 操作（释放资源）。等待队列、进程状态和调度器配合，使线程在资源不可用时真正睡眠，而不是忙等待。
+
+#### 核心实现
+
+```c
+typedef struct {
+    int value;
+    wait_queue_t wait_queue;
+} semaphore_t;
+```
+
+`down()` 的关键流程：
+
+1. 关中断检查 `sem->value > 0`；
+2. 有资源时直接减 1 并返回；
+3. 没有资源时，在栈上构造 `wait_t`，调用 `wait_current_set()` 将当前进程设置为 `PROC_SLEEPING` 并挂入信号量等待队列；
+4. 开中断后调用 `schedule()`，让其他进程运行；
+5. 被 `up()` 唤醒后从 `schedule()` 返回，确认唤醒原因并清理等待节点。
+
+`up()` 的关键流程：
+
+1. 关中断检查等待队列；
+2. 没有等待者时执行 `sem->value++`；
+3. 有等待者时取出队首 `wait_t`，调用 `wakeup_wait()` 将等待进程从 `PROC_SLEEPING` 改为 `PROC_RUNNABLE` 并入就绪队列；
+4. 被唤醒的进程不会立即抢占当前 CPU，而是在之后的 `schedule()` 才真正恢复执行。
+
+`try_down()` 是 `down()` 的非阻塞版本：有许可时减一并返回真，否则立即返回假，不进入等待队列。`sem_init()` 初始化 `value` 和等待队列，`wait_queue_empty()`、`wait_queue_first()` 等接口维护睡眠线程顺序。
+
+#### Spec
+
+```text
+Pre-Condition:
+  sem 已经由 sem_init(&sem, value) 初始化；
+  调用 down/up 的 current 是有效的进程控制块。
+
+Post-Condition:
+  Case 1（value > 0 的 down）：value 减 1，不进入等待队列；
+  Case 2（value == 0 的 down）：当前进程变为 PROC_SLEEPING，
+         进入 sem->wait_queue，随后通过 schedule() 让出 CPU；
+  Case 3（无等待者的 up）：value 加 1；
+  Case 4（有等待者的 up）：队首等待进程被唤醒并变为 PROC_RUNNABLE，
+         许可在等待者之间传递，不产生丢失唤醒；
+  Case 5（try_down）：不阻塞，成功减 1，失败不修改状态。
+
+Failure:
+  不允许在关中断区间丢失中断状态；
+  等待队列和 value 的修改必须原子；
+  不能让等待线程通过忙循环消耗 CPU；
+  不能在未恢复中断状态的情况下进入 schedule()。
+```
+
+#### 使用的 Prompt
+
+同步框架的 `sem.c`、`wait.c` 已在实验中提供，不要求学生重写。进程/系统调用依赖和最终验证分别见 `report/prompt.md` 的 **P04/P06**；Challenge 1 对信号量持有者的观测见 **P07**。
+
+#### 验证状态
+
+- `make grade`：Condition Variable 50/50 + Philosopher Monitor 50/50 = **100/100**；
+- `sleep` 运行并输出 `sleep pass.`，说明定时器睡眠和唤醒链路正常；
+- `sleepkill` 运行并输出 `sleepkill pass.`，说明睡眠进程被 kill 后可以正常唤醒退出；
+- 普通启动中 Challenge 1 自测输出 `[Challenge1] PASS`。
 
 ### 4.2 功能模块：管程机制
 
-（待补充）
+**负责人：**2411822-刘国全
+
+#### 功能说明
+
+管程封装共享变量、互斥访问和条件变量。Lab7 的 `monitor_t` 包含保护管程的 `mutex`、用于 Hoare 交接的 `next`、记录正在等待 `next` 的线程数的 `next_count` 以及条件变量数组 `cv`；`condvar_t` 包含信号量 `sem`、等待者计数 `count` 和所属管程 `owner`。
+
+`sched` 框架负责让线程睡眠和重新运行，管程负责保证任意时刻只有一个线程处于管程内部；当线程需要等待某个条件时，通过 `cond_wait()` 释放管程并睡眠，由另一线程在共享状态改变后通过 `cond_signal()` 唤醒。
+
+#### 核心实现
+
+```c
+typedef struct condvar {
+    semaphore_t sem;        // 等待者睡眠使用的信号量
+    int count;              // 等待该条件的线程数
+    monitor_t *owner;       // 所属管程
+} condvar_t;
+
+typedef struct monitor {
+    semaphore_t mutex;      // 管程互斥信号量
+    semaphore_t next;       // 等待管程交接的线程
+    int next_count;         // 正在等待 next 的线程数
+    condvar_t *cv;          // 条件变量数组
+} monitor_t;
+```
+
+`cond_wait(cv)`：
+
+1. `cv->count++`，记录当前线程正在等待该条件；
+2. 释放管程：如果 `next_count > 0`，调用 `up(&mtp->next)`；否则调用 `up(&mtp->mutex)`；
+3. 调用 `down(&cv->sem)` 进入等待；
+4. 被唤醒并重新获得管程执行权后，执行 `cv->count--`。
+
+`cond_signal(cv)`：
+
+1. 如果 `cv->count == 0`，直接返回，条件变量信号不会保存到未来；
+2. 如果存在等待者：`mtp->next_count++`，执行 `up(&cv->sem)` 唤醒一个等待线程；
+3. 当前线程执行 `down(&mtp->next)`，暂时让出管程；
+4. 被唤醒的等待线程退出管程时，如果 `next_count` 大于 0，会通过 `up(&mtp->next)` 让原信号线程继续执行；最后执行 `mtp->next_count--`。
+
+这是 Hoare 管程的“通知后立即交接”语义：条件变量只唤醒等待者，不提前保存未来信号；`next_count` 和 `next` 保证同一时刻只有一个线程处于管程内。
+
+#### Spec
+
+```text
+Pre-Condition:
+  cond_wait/cond_signal 的调用者已经持有 owner->mutex；
+  cvp->owner 指向已经初始化的 monitor_t；
+  monitor_init 已经初始化 mutex、next 和 cv[]。
+
+Post-Condition:
+  cond_wait:
+    cv->count 增加后释放管程，当前线程在 cv->sem 上睡眠；
+    被唤醒并重新获得管程后 cv->count 减少，调用者继续执行；
+  cond_signal:
+    cv->count == 0 时不改变 mutex/next/next_count/cv 状态；
+    cv->count > 0 时唤醒至多一个等待者，并通过 next/next_count 完成
+    Hoare 管程所有权交接。
+
+Failure:
+  不能在未持有管程时调用 cond_wait/cond_signal；
+  不能通过循环忙等代替睡眠；
+  不能在 cv->count == 0 时错误阻塞或增加计数；
+  必须保证睡眠释放管程、唤醒重新获得管程，不能出现丢失唤醒。
+```
+
+#### 使用的 Prompt
+
+见 `report/prompt.md` **P02**。提示词要求保留框架 `monitor.h` 的数据结构和信号量接口，不引入忙等待，并覆盖 `count`、`next_count`、空条件变量、等待/唤醒和 Hoare 交接等边界。
+
+#### 验证状态
+
+- `[Test 1] Condition Variable: PASS (50/50)`；
+- `[Test 2] Philosopher Monitor: PASS (50/50)`；
+- 管程版哲学家在正常启动中运行并回收全部线程，输出 `all user-mode processes have quit.`；
+- 联调中修复了管程退出路径的 `next_count` 交接问题，修复后 `make grade` 保持 **100/100**。
+
+#### 问题与修复
+
+- **问题**：初版 `cond_wait/cond_signal` 及哲学家退出路径没有完整处理 `next_count` 的 Hoare 交接，导致某些唤醒路径出现等待线程无法继续执行。
+- **处理**：按“`next_count > 0` 时优先 `up(next)`，否则 `up(mutex)`”的统一规则修正管程退出/等待/唤醒路径，并用 `test_lab7.c` 的 handoff 和哲学家压力测试验证。
 
 ### 4.3 功能模块：同步互斥测试
 
-（待补充）
+**负责人：**2411350-刘爽
+
+#### 功能说明
+
+`kern/sync/check_sync.c` 同时提供信号量版和管程版哲学家就餐程序。`check_sync()` 先运行信号量版，再初始化 `monitor_t mt` 和 `state_condvar[]`，创建 5 个哲学家线程并等待回收。管程版中每个哲学家在 `THINKING`、`HUNGRY`、`EATING` 三种状态之间循环，只有左右邻居都不在 `EATING` 时才允许进入 `EATING`。
+
+`tools/inject.py` 在评分时将 `tools/test_lab7.c` 注入 `check_sync()` 入口：
+
+- `test_lab7_condvar()`：验证空条件变量 signal 不改变状态、多个 waiter 的计数与唤醒、`next_count` 交接以及条件变量/管程状态一致性；
+- `test_lab7_philosopher()`：验证 `phi_test_condvar()` 的邻居判断、阻塞/唤醒、左右邻居检查、状态机不变量和多线程压力运行。
+
+#### 核心实现
+
+管程版三个函数：
+
+```c
+static void phi_test_condvar(int32_t i);
+static void phi_take_forks_condvar(int32_t i);
+static void phi_put_forks_condvar(int32_t i);
+```
+
+- `phi_test_condvar(i)`：仅当 `state_condvar[i] == HUNGRY` 且 `LEFT(i)`、`RIGHT(i)` 都不在 `EATING` 时，将 `state_condvar[i]` 设为 `EATING`，并通过 `cond_signal(&mtp->cv[i])` 通知等待者；
+- `phi_take_forks_condvar(i)`：`down(&mtp->mutex)` 进入管程，设为 `HUNGRY`，调用 `phi_test_condvar(i)`；条件不满足时调用 `cond_wait(&mtp->cv[i])` 等待；最后 `up(&mtp->mutex)`；
+- `phi_put_forks_condvar(i)`：`down(&mtp->mutex)` 进入管程，将 `i` 设为 `THINKING`，重新检查 `LEFT(i)` 和 `RIGHT(i)`，最后 `up(&mtp->mutex)`。
+
+#### Spec
+
+```text
+Pre-Condition:
+  monitor_init(&mt, N) 已完成；
+  5 个哲学家状态初始化为 THINKING；
+  cond_wait/cond_signal 和信号量/等待队列工作正常；
+  test_lab7.c 已按 inject.py 注入到 check_sync() 入口。
+
+Post-Condition:
+  信号量版与管程版哲学家均完成有限次循环并退出；
+  相邻两个哲学家不会同时处于 EATING；
+  所有等待线程能被 cond_signal 唤醒并回收；
+  [Test 1] Condition Variable: PASS (50/50)；
+  [Test 2] Philosopher Monitor: PASS (50/50)。
+
+Failure:
+  HUNGRY 状态不能忙等待；
+  cond_signal 在有等待者时最多唤醒一个，无等待者时不阻塞；
+  cond_wait 必须释放管程并重新获取；
+  不能让相邻哲学家同时进入 EATING；
+  不能遗留无法回收的哲学家线程或导致 40 秒评分超时。
+```
+
+#### 使用的 Prompt
+
+见 `report/prompt.md` **P03**（哲学家管程函数）和 **P06**（构建、评分与回归验证）。
+
+#### 验证状态
+
+- `make grade`：`condition variable: PASS (50/50)`、`philosopher monitor: PASS (50/50)`、`Total Score: 100/100`；
+- `sleep`：`sleep pass.`；
+- `sleepkill`：`sleepkill pass.`；
+- Challenge 1 自测：`[Challenge1] PASS`；
+- Challenge 2 RCU 自测：`[RCU] PASS`；
+- 未修改 `tools/grade.sh`、`tools/inject.py` 和 `tools/test_lab7.c` 的评分逻辑。
 
 ### 4.4 功能模块：死锁与唤醒分析
 
@@ -363,13 +604,105 @@ Failure:
 
 ### 4.6 功能模块：Challenge 2 简化 RCU
 
-（待补充）
+**负责人：**2411822-刘国全
+
+#### 功能说明
+
+Challenge 2 要求在 ucore 中实现简化的 RCU 同步机制。RCU（Read-Copy-Update）通过“读侧不加互斥锁、写侧等待宽限期后再回收旧数据”的方式，让读操作不必和写操作竞争同一把锁。本实验的系统只有单核，因此实现重点放在 RCU 的核心语义：
+
+1. 读侧临界区：`rcu_read_lock()` / `rcu_read_unlock()`；
+2. 宽限期等待：`synchronize_rcu()`；
+3. 延迟回收：`call_rcu()` 将回调挂起，`rcu_barrier()` 在宽限期结束后执行回调；
+4. 指针发布/读取辅助：`rcu_assign_pointer()` / `rcu_dereference()`。
+
+#### 核心实现
+
+新建 `kern/sync/rcu.h`、`kern/sync/rcu.c`，使用全局读侧计数和信号量实现单核宽限期：
+
+- `rcu_read_lock()`：
+  - 关中断后递增 `rcu_readers`，再恢复中断；
+  - 读侧临界区内不使用管程/信号量，因此可以容忍线程被抢占；只要读者还没调用 `rcu_read_unlock()`，其计数就保持大于 0。
+- `rcu_read_unlock()`：
+  - 关中断后递减 `rcu_readers`；
+  - 当计数降为 0 且有 `rcu_gp_waiters` 时，调用 `up(&rcu_gp_sem)` 唤醒等待宽限期的写者；
+  - 不对读者的用户态逻辑做任何阻塞或忙等待。
+- `synchronize_rcu()`：
+  - 循环检查 `rcu_readers`，若为 0 立即返回；
+  - 否则增加 `rcu_gp_waiters`，在 `rcu_gp_sem` 上 `down()` 睡眠；
+  - 被唤醒后重新检查读者计数，避免新读者进入造成的丢失唤醒或提前返回。
+- `call_rcu(head, func)`：
+  - 使用嵌入在对象中的 `struct rcu_head`，不调用 `kmalloc()`；
+  - 在关中断保护下把回调节点插入 `rcu_callbacks` 链表。
+- `rcu_barrier()`：
+  - 先调用 `synchronize_rcu()` 等待当前读者全部退出；
+  - 再通过 `rcu_process_callbacks()` 取出并逐个执行回调；
+  - 回调列表在关中断下摘链，回调函数可以在无锁状态下执行。
+- `rcu_dereference(p)` / `rcu_assign_pointer(p, v)`：
+  - 作为简化的读/发布辅助宏，用于表达写侧发布新指针、读侧取得旧指针的语义。
+
+为了验证宽限期，`rcu_test()` 在 `init_main()` 中位于 `check_sync()` 和 `deadlock_test()` 之后运行。测试先由读者线程执行 `rcu_read_lock()`，然后通过 `do_sleep(2)` 在持有读侧计数的情况下让出 CPU；主线程进入 `rcu_barrier()` 后必须睡眠等待，直到读者醒来执行 `rcu_read_unlock()` 才完成宽限期并调用延迟回收回调。
+
+#### Spec
+
+```text
+Pre-Condition:
+  rcu_init() 已经初始化 rcu_gp_sem、rcu_readers、rcu_gp_waiters 和回调链表；
+  每个 rcu_read_lock() 都有配对的 rcu_read_unlock()；
+  call_rcu() 的 head 和 func 非空，且 head 在回调执行前保持有效。
+
+Post-Condition:
+  Case 1（无读者）：synchronize_rcu() 立即返回；
+  Case 2（有读者）：synchronize_rcu() 不得在 rcu_readers > 0 时返回，
+         读者退出后通过 rcu_read_unlock() 唤醒等待者；
+  Case 3（延迟回调）：call_rcu() 只登记回调，rcu_barrier() 在宽限期
+         完成后执行回调；
+  Case 4（指针辅助）：rcu_assign_pointer/rcu_dereference 正确发布和读取指针；
+  Case 5（自测）：输出 no-reader grace period、reader blocks grace period、
+         deferred reclamation 和最终 [RCU] PASS。
+
+Failure:
+  读者未配对 unlock 或永久不退出会使宽限期无法完成；
+  不能在读侧临界区内调用 synchronize_rcu() 等待自己；
+  回调不得在宽限期结束前执行；
+  回调链表和读侧计数必须在中断保护下维护，不能丢失唤醒。
+```
+
+#### 使用的 Prompt
+
+见 `report/prompt.md` **P08**。提示词要求实现 RCU 读侧计数、宽限期、`call_rcu()` 延迟回调、`rcu_barrier()` 和测试场景，并明确单核简化实现的范围。
+
+#### 验证状态
+
+实际运行正常内核启动后，QEMU 串口输出：
+
+```text
+[RCU] no-reader grace period: PASS
+[RCU] reader blocks grace period: PASS
+[RCU] deferred reclamation: PASS
+[RCU] PASS
+```
+
+自测完成后继续运行 `hello` 并输出 `hello pass.`；`make grade` 仍为：
+
+```text
+condition variable: PASS (50/50)
+philosopher monitor: PASS (50/50)
+Total Score: 100/100
+```
+
+这说明 Challenge 2 的读侧计数、宽限期睡眠/唤醒和延迟回收没有破坏 Lab7 的同步与调度主流程。
+
+#### 问题与修复
+
+- **问题**：初版 `rcu.h` 中 `rcu_callback_t` 在 `struct rcu_head` 完整声明之前使用，编译时产生 `struct rcu_head declared inside parameter list` 和函数指针不兼容警告。修复：先前置声明 `struct rcu_head`，再定义回调 typedef 和结构体，`make` 编译恢复无相关警告。
+- **边界处理**：`synchronize_rcu()` 必须使用循环并在每次唤醒后重新检查 `rcu_readers`，不能假设一次 `up()` 就代表没有新读者；`rcu_gp_waiters` 记录等待者数量，避免无等待者时残留无效唤醒。
+- **实现范围**：本实验为单核简化 RCU，回调由 `rcu_barrier()` 显式执行，不实现 Linux 的 per-CPU RCU、`rcu_node` 树、异步 softirq 回收和 stall detector；这一范围限制已在设计说明中明确。
 
 ---
 
 ## 五、测试与验证
 
-**负责人：**2413423-王乐妍（本节记录已完成的集成测试与本人负责模块测试；其他 Challenge 测试由对应负责人补充）
+**负责人：**2413423-王乐妍、2411822-刘国全（集成验证与最终合并）
 
 ### 5.1 测试环境说明
 
@@ -379,7 +712,7 @@ Failure:
 - **回归与自测运行方式**：
   - 评分测试：在 `code/` 下执行 `make grade`。
   - 睡眠回归：执行 `make build-sleep` 生成以 `user/sleep` 为启动用户程序的镜像后运行 `make qemu`；同理执行 `make build-sleepkill` 后运行 `make qemu`。（Makefile 通过通用模式规则 `build-%` 传入 `-DTEST=$*` 与对应二进制符号。）
-  - Challenge 1 自测：正常构建启动内核（`make qemu`）时，`init_main` 会依次执行 `deadlock_init()`、`check_sync()`（管程版哲学家负载）和 `deadlock_test()`，无需修改评分文件即可在串口日志中复现自测输出。
+  - Challenge 1/2 自测：正常构建启动内核（`make qemu`）时，`init_main` 会依次执行 `deadlock_init()`、`rcu_init()`、`check_sync()`（管程版哲学家负载）、`deadlock_test()` 和 `rcu_test()`，无需修改评分文件即可在串口日志中复现自测输出。
 
 ### 5.2 测试矩阵
 
@@ -395,6 +728,10 @@ Failure:
 | Challenge 1 重入 | 真实线程二次 `down` 同一互斥量；`init` 重复 `monitor_enter` | 信号量重入与管程重入分支、阻塞前捕获、主线程救援恢复 | 通过，`[Challenge1] reentry case: DETECTED` |
 | Challenge 1 多进程进入 | 持有者停留在管程内，另一线程绕过 `down(mutex)` 调用 enter hook | 非空逻辑持有者与闯入者区分、PID/管程地址诊断输出 | 通过，`[Challenge1] multi-enter case: DETECTED` |
 | Challenge 1 总结与系统继续运行 | 上述自测全部完成后 | 总判定、自测清理后能否继续调度并运行普通用户程序 | 通过，输出 `[Challenge1] PASS`，随后 `hello pass.` |
+| Challenge 2 RCU 无读者宽限期 | 正常启动执行 `rcu_test()` | `rcu_readers == 0` 时 `synchronize_rcu()` 立即返回 | 通过，`[RCU] no-reader grace period: PASS` |
+| Challenge 2 RCU 读者阻塞宽限期 | 读者先 `rcu_read_lock()` 并 `do_sleep(2)`，写者执行 `rcu_barrier()` | 活跃读者期间写者必须等待，读者退出后才能完成宽限期 | 通过，`[RCU] reader blocks grace period: PASS` |
+| Challenge 2 延迟回收 | `call_rcu()` 后在读者退出后执行 `rcu_barrier()` | 回调不能在宽限期前执行，退出后执行并完成释放语义 | 通过，`[RCU] deferred reclamation: PASS` |
+| Challenge 2 RCU 总判定 | 上述测试全部完成 | 指针辅助、回调、宽限期和后续用户程序均正常 | 通过，`[RCU] PASS`，随后 `hello pass.` |
 
 **关于测试末尾 `kernel panic` 输出的说明：**
 
@@ -439,17 +776,34 @@ sbi_trap_error: hart0: trap handler failed (error -2)
 
 ![Challenge 1 自测全部通过](images/challenge1.png)
 
+#### Challenge 2 RCU 自测输出
+
+Challenge 2 的 RCU 自测实际 QEMU 串口输出如下：
+
+```text
+[RCU] no-reader grace period: PASS
+[RCU] reader blocks grace period: PASS
+[RCU] deferred reclamation: PASS
+[RCU] PASS
+```
+
+自测结束后继续执行 `hello`，输出 `hello pass.`；`make grade` 仍为 `100/100`。
+
 ---
 
 ## 六、实验总结与收获
 
-> 以下为 2413423-王乐妍的个人总结部分，其他成员的个人体会可在对应小节下继续补充。
+> 以下为三位成员的个人总结，按成员分别记录。
 
 ### 6.1 对操作系统的理解
 
 **王乐妍：**这次实验让我对“阻塞、唤醒、调度”三者边界有了比单看调度算法时更具体的认识。以前容易把 `up` 理解成“把对方立刻跑起来”，读完 `__up` 和 `wakeup_proc` 后才清楚：唤醒只是把 PCB 从 `PROC_SLEEPING` 改成 `PROC_RUNNABLE` 并放回就绪队列，把资源许可移交给它；它什么时候真正在 CPU 上继续执行，取决于下一次 `schedule()` 什么时候选中它。时钟中断同样如此，中断里只做时间片扣减和置 `need_resched`，真正的切换集中在 `schedule()` 的安全点完成，才避免了中断重入和运行队列状态被打乱。
 
 另一个体会是管程的“互斥锁”不完全等同于底层 `mutex` 信号量的简单加减。Hoare 管程里，`cond_signal` 发送者睡在 `next` 上、接收者在条件变量上醒来后直接获得管程访问权，退出管程时可能 `up(next)` 而不是 `up(mutex)`。只有把所有进入、睡眠释放、唤醒返回、signal 返回的路径放在一起看，才能理解为什么漏掉一次 `next_count` 判断就会让测试永久卡住。死锁也不只发生在“五把叉子”这种经典图上，错误的协议交接同样会制造单点永久等待。
+
+**刘国全：**本实验让我把 Lab2/Lab4/Lab5 的内存依赖和 Lab7 的同步机制真正接了起来。先把 PMM/VMA/COW、进程生命周期和 Trap 依赖恢复，才看到 `semaphore_t` 的 `wait_queue_t -> wait_current_set -> schedule -> wakeup_proc` 这条链为什么离不开 PCB、调度器和中断保护；实现条件变量时，也体会到 Hoare 管程中 `mutex`、`next` 和 `next_count` 不是冗余字段，而是保证同一时刻只有一个线程处于管程内部的关键。Challenge 2 的 RCU 则让我理解了“读侧不加锁”并不等于没有同步：读侧计数、宽限期、延迟回调必须围绕调度点和中断保护来设计。
+
+**刘爽：**我主要负责进程生命周期、系统调用和 `switch.S` 的恢复，并实现 `check_sync.c` 的管程版哲学家。这个过程中最深的体会是：进程能 fork、能切换页表只是基础，真正让 `do_wait/do_exit/do_sleep` 和哲学家线程正常工作，还需要 `schedule()`、信号量等待队列、计时器和 Trap 返回路径全部一致。哲学家函数中的 `phi_test_condvar`、`phi_take_forks_condvar`、`phi_put_forks_condvar` 看起来只是状态判断，但必须严格遵守管程互斥和 Hoare 交接协议，否则相邻哲学家可能同时进入 `EATING` 或线程永久阻塞。
 
 ### 6.2 AI 协作开发经验
 
@@ -458,6 +812,10 @@ sbi_trap_error: hart0: trap handler failed (error -2)
 Prompt 不能替代集成验证的地方也很明显。P05 只负责五个调度/Trap 文件，但整机跑通还依赖 `proc.c` 的 `do_sleep()` 和 `init_main()` 中 `check_sync()` 的调用时机；`make grade` 首次 Test 2 卡死也不是调度器本身的问题，而是管程版哲学家两条退出路径漏掉了按 `next_count` 交接 `next` 信号量，这个协议层 Bug 必须靠读 `next`/`mutex` 的真实等待队列关系定位。P07 虽然列清了接口，但 `cond_wait`/`cond_signal` 的 Hoare 交接如何映射到检测器的 `owner` 字段，同样是在联调出现误报后才补齐的。我的经验是：Prompt 负责把接口、边界条件和失败模式写死，生成后仍要顺着真实调用链做一遍静态推演，再用 `make grade`、`sleep` 和故障注入自测三层证据验证，不能只看编译通过。
 
 此外，在 Windows 与 WSL 混合操作时还要留意仓库换行符配置：`core.autocrlf` 导致 `grade.sh` 变成 CRLF 的问题与 C 代码逻辑无关，却会直接阻塞评分，排查时需要把“环境/脚本执行问题”和“内核功能问题”分开定位。
+
+**刘国全：**我用 Prompt 先让 AI 按已有接口约束恢复 PMM/VMA，再实现 `cond_wait/cond_signal` 和 RCU。最有效的做法是把 `[RELY]` 中的结构字段、信号量接口和“不能忙等待”“必须释放/重新获得管程”等约束写清；AI 生成的代码仍要通过对象文件编译、QEMU 串口日志和真实 `make grade` 三重检查。实际遇到的主要问题是管程退出路径与 `next_count`/`next` 的交接容易漏判断，以及 RCU 头文件中前向声明顺序导致函数指针类型警告；前者靠联调定位，后者靠编译器警告修复。我的经验是：Prompt 可以加快代码恢复，但同步协议和调度时序必须在真实执行中验证。
+
+**刘爽：**我使用 Prompt 帮助迁移 `proc.c`、`syscall.c` 和 `check_sync.c`，重点是让 AI 先读当前分支的接口和已有辅助函数，再按函数签名补全。`do_fork/do_wait/do_exit` 的失败清理路径、`switch_to()` 的上下文保存以及哲学的左右邻居检查都不能只凭自然语言描述，必须逐条对照源码和测试断言。第一次联调时 Test 2 卡住，最终定位到哲学家退出时没有按 `next_count` 优先 `up(next)`；这说明 AI 生成的功能代码仍需要人沿着等待队列和 Hoare 管程状态逐行推演。
 
 ### 6.3 本实验涉及的重要知识点
 
@@ -472,6 +830,24 @@ Prompt 不能替代集成验证的地方也很明显。P05 只负责五个调度
 | 死锁与资源等待图 | 哲学家互斥条件、循环等待检测 `proc -> sem -> owner` | 正常阻塞会有人来唤醒，死锁是资源依赖闭环；消除同时持有部分资源或保证图无环可避免 |
 | 动态插桩与观测隔离 | `deadlock.c` 静态记录表、`local_intr_save/restore` 保护、hook 只读观测 | 检测器不能改变原同步结果，必须处理栈对象地址复用、嵌套关中断和诊断打印重入问题 |
 
+**刘国全：**
+
+| 实验知识点 | 对应 OS 原理 | 含义、关系和差异 |
+|------------|--------------|------------------|
+| PMM、页表、VMA、COW 与 `page_insert/page_remove` | 物理内存管理、虚拟内存、写时复制 | 实验用单核和简化 PMM/VMA 说明“页表项 + 引用计数 + 缺页异常”的配合；真实系统还要处理 NUMA、页缓存、Swap 政策、内存回收和并发锁 |
+| 信号量、等待队列、`down/up` | 进程同步、阻塞/唤醒、调度 | `value` 表示资源许可，等待队列保存阻塞线程，`schedule()` 完成真正的切换；真实系统的锁还要处理自旋、抢占、优先级继承和锁序检测 |
+| 条件变量与管程 | Hoare 管程、互斥访问、条件同步 | `cond_wait` 释放管程后等待，`cond_signal` 通过 `next/next_count` 交接管程；实验管程只有单核、固定任务模型，真实语言/内核管程更复杂 |
+| RCU 读侧计数、宽限期和延迟回调 | Read-Copy-Update、内存回收、调度点 | 读侧不加互斥锁，写侧等待宽限期后回收；本实验是单核简化模型，真实 RCU 需要 per-CPU 状态、异步回调和 stall detection |
+
+**刘爽：**
+
+| 实验知识点 | 对应 OS 原理 | 含义、关系和差异 |
+|------------|--------------|------------------|
+| `alloc_proc/do_fork/do_execve/do_wait/do_exit/do_sleep` | 进程生命周期、PCB、父子进程树 | 实验用 kernel thread + 用户进程演示状态变化、资源回收和睡眠；真实系统还涉及权限、信号、文件描述符、作业控制和审计 |
+| `switch_to`、`filesp`、`proc_run` | 上下文切换、进程地址空间和文件表 | 实验中 `context` 保存 callee-saved 寄存器，`trapframe` 保存 U/S 现场；真实系统还要保存浮点/SIMD、ASID/TLB、文件和内核栈安全状态 |
+| `check_sync` 信号量版/管程版哲学家 | 死锁、互斥、有限资源分配 | 信号量版通过叉子信号量和测试避免同时进餐，管程版集中管理状态并等待条件；真实系统可能使用资源层次、银行家算法或锁序约束 |
+| `semaphore_t`/`wait_queue_t` 与 `schedule()` | 阻塞 I/O、等待队列、唤醒调度 | `up()` 只是将等待进程变为 `RUNNABLE`，真正运行仍需经过调度；实验使用关闭中断保护队列，真实 SMP 系统需要自旋锁和内存屏障 |
+
 ### 6.4 本实验未覆盖的重要 OS 知识点
 
 **王乐妍：**
@@ -482,18 +858,29 @@ Prompt 不能替代集成验证的地方也很明显。P05 只负责五个调度
 4. **内核交互式调试器与非交互诊断的结合**：实验要求提到进入 monitor 状态，本实现采用非阻塞打印诊断以保证自动化测试继续运行，没有深入实现 `kmonitor` 的非阻塞命令处理、断点单步与远程 GDB 联调在死锁现场中的应用。
 5. **真实 Linux 的锁依赖检查（lockdep）与 RCU 完整机制**：本实验只跟踪瞬时等待边，没有像 lockdep 那样维护“锁类获取顺序”来预测潜在 AB-BA 死锁；Challenge 2 的简化 RCU 也未涉及 Linux 的多级 rcu_node 树、停滞检测与 `rcu_barrier` 等完整机制。
 
+**刘国全补充：**
+
+1. **真实 RCU 的 per-CPU 宽限期和内存顺序**：本实验只有全局 `rcu_readers`，真实 RCU 需要 per-CPU 计数、quiescent state、CPU 热插拔、内存屏障以及异步回调线程；单核实现不能直接代表 SMP 下的 RCU 语义。
+2. **并发内存回收与 ABA 问题**：RCU 外还存在 hazard pointer、epoch-based reclamation、引用计数和内存屏障；这些机制在无锁数据结构和多核缓存一致性下必须一起分析。
+3. **完整页缓存和 mmap 共享/私有映射**：本实验的同步实验没有实现 Lab9 的 `MAP_SHARED/MAP_PRIVATE`、脏页回写、文件页缓存和反向映射，这些属于后续虚拟内存与文件系统协同问题。
+
+**刘爽补充：**
+
+1. **真实进程权限、信号和作业控制**：本实验的 fork/exec/kill 只覆盖最基础的进程树和退出码，没有涉及 uid/gid、信号递送与处理、终端作业控制和容器隔离。
+2. **文件系统与进程文件表的持久化语义**：`filesp` 的复制/共享和 `switch_to` 只保证本次内核运行中的状态一致，真实系统还涉及文件锁、引用计数持久化、崩溃一致性和异步 I/O。
+3. **网络/设备中断下的阻塞与唤醒**：本实验主要验证时钟、信号量和管程唤醒；真实设备中断、DMA、网卡收发和多核 IPI 会产生更复杂的阻塞唤醒与竞态。
+
 ---
 
 ## 七、提交检查
 
-> 当前状态为 Lab7 联调完成、报告各章节合并前的检查记录；全组最终合并后可再统一确认报告与 Prompt 完整性两项。
-
-- [x] 本人负责代码中的 `YOUR CODE` 占位已补全，保留 `lab2`～`lab7` 注释标记并填入学号 `2413423`
-- [x] 本人负责的 `schedule()`、RR/Stride 五接口、`interrupt_handler()`、`exception_handler()`、`RESTORE_ALL`、`__alltraps` 已实现
+- [x] 所有成员负责的代码均已合入，保留 `lab2`～`lab7` 注释标记并填入学号
+- [x] 调度/Trap、进程/系统调用、条件变量、哲学家管程和内存依赖均可运行
 - [x] Challenge 1 `deadlock.c/.h`、同步路径最小插桩及四组自测已实现并通过（`[Challenge1] PASS`）
+- [x] Challenge 2 `rcu.c/.h`、读侧计数、宽限期、延迟回调和 `[RCU] PASS` 已实现
 - [x] 管程版哲学家退出路径已按 Hoare `next_count` 协议交接，`cond_wait`/`cond_signal` 及哲学家功能通过评分测试
 - [x] `make grade` 实测通过（Condition Variable 50/50 + Philosopher Monitor 50/50 = `100/100`）
-- [x] `sleep` 与 `sleepkill` 回归通过，分别输出 `sleep pass.` 与 `sleepkill pass.`
-- [x] 测试截图（`grade.png`、`sleep.png`、`sleepkill.png`、`challenge1.png`）已放入 `report/images/` 并在报告中引用
-- [x] 本人使用的 Prompt（P05、P07）已整理进 `report/prompt.md`，原始内容与实测结果一致
-- [ ] 其他成员负责的实验目的、3.1/3.2、4.1～4.3、4.6 及个人总结段落已合并（待对应成员补充后勾选）
+- [x] `sleep`、`sleepkill`、`hello` 回归通过
+- [x] `report/report.md` 的 3.1/3.2、4.1～4.6、5、6 和 7 已合并
+- [x] `report/prompt.md` 的 P01～P08 已汇总
+- [x] 现有真实截图（`grade.png`、`sleep.png`、`sleepkill.png`、`challenge1.png`）已放入 `report/images/` 并在报告中引用；RCU 自测实际输出记录在 5.3 节

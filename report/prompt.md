@@ -1,15 +1,231 @@
 # Lab7 Prompt 汇总
 
-> 按四段式规范记录本实验使用的 Prompt。以下先收录王乐妍（2413423）实际使用的两条 Prompt（P05、P07），其余编号由对应负责人合并时补充。
+> 按四段式规范记录本实验使用的全部 Prompt 与真实结果。本文由三位成员分项整理，最后由刘国全合并。
 
 ## 一、Prompt 索引
 
 | 编号 | 负责人 | 功能模块 | 结果 |
 |------|--------|----------|------|
+| P01 | 2411822-刘国全 | Lab2/Lab4/Lab5 内存依赖恢复（PMM/VMM/COW） | 完成，内核可启动并通过内存检查 |
+| P02 | 2411822-刘国全 | `cond_wait()` / `cond_signal()` 条件变量 | 完成，`[Test 1] Condition Variable: PASS (50/50)` |
+| P03 | 2411350-刘爽 | 管程版哲学家就餐函数 | 完成，`[Test 2] Philosopher Monitor: PASS (50/50)` |
+| P04 | 2411350-刘爽 | 进程、系统调用与 `switch.S` 前序依赖恢复 | 完成，`make grade` 100/100，`sleep`/`sleepkill` 通过 |
 | P05 | 2413423-王乐妍 | 调度器与 Trap 依赖恢复（`sched.c`、RR/Stride、`trap.c`、`trapentry.S`） | 已完成，整机启动并运行，`make grade` 100/100 |
+| P06 | 2413423-王乐妍 / 2411822-刘国全 | 集成构建、评分、睡眠回归和报告合并 | 完成，`make grade` 100/100，`sleep`/`sleepkill`/`hello` 通过 |
 | P07 | 2413423-王乐妍 | Challenge 1：死锁与重入探测模块及同步路径最小插桩 | 已完成，自测全部 PASS 且 `make grade` 保持 100/100 |
+| P08 | 2411822-刘国全 | Challenge 2：简化 RCU 机制 | 完成，`[RCU] PASS`，`make grade` 100/100 |
 
-（其余 Prompt 条目由对应负责人补充。）
+---
+
+## P01：Lab2/Lab4/Lab5 内存依赖恢复
+
+**负责人：**2411822-刘国全
+
+**使用工具与模型：**Codex（VS Code/终端 Agent），DeepSeek Flash（推理强度 high）
+
+**使用目的：**在 Lab7 骨架中恢复启动、进程内存和 COW 所需的内存管理代码，使同步互斥实验能够真正创建内核线程、运行用户程序和进行缺页处理。
+
+### Prompt
+
+```text
+[PROMPT]
+在 lab7 骨架中恢复 Lab2/Lab4/Lab5 已验证的内存依赖：
+kern/mm/default_pmm.c、pmm.c、vmm.c，以及 mmu.h 中的 PTE_COW。
+恢复 First-Fit PMM 的初始化、分配、释放和合并；补齐 page_init、page_insert、
+page_remove、copy_range、dup_mmap 和 do_pgfault；保留 Lab7 已有 VMA、信号量
+和 timer 框架，不修改 monitor/sem/wait/sched 的接口，也不修改 tools/ 下的
+评分和测试文件。直接修改实际文件并保留对应的 lab2/lab4/lab5 注释标记。
+
+[RELY]
+- struct Page、free_area_t、pmm_manager、default_pmm_manager
+- get_pte、page_insert、page_remove、copy_range、unmap_range、tlb_invalidate
+- struct mm_struct、struct vma_struct、mm_map、dup_mmap、do_pgfault
+- PTE_V/PTE_R/PTE_W/PTE_X/PTE_U/PTE_COW、USER_ACCESS、PGSIZE
+- Lab7 的 monitor/condvar 与 timer/scheduler 接口
+
+[GUARANTEE]
+- 物理页分配/释放、分裂和相邻块合并保持 nr_free 与链表一致
+- page_insert/page_remove 维护引用计数、PTE 和 TLB
+- copy_range/dup_mmap 建立 COW 映射，do_pgfault 在写异常时复制页面
+- 不改动同步框架的接口和行为
+
+[SPECIFICATION]
+Pre-Condition:
+  dtb_init/pmm_init 已提供物理内存范围；boot_pgdir 和 va_pa_offset 已建立；
+  mm 和 vma 接口已定义。
+
+Post-Condition:
+  check_alloc_page/check_pgdir/check_boot_pgdir/check_vma_struct/check_vmm 通过；
+  fork 产生的父子进程共享 COW 页，写时触发复制并恢复可写映射；
+  `make grade` 的 Condition Variable 与 Philosopher Monitor 均能运行。
+
+Failure:
+  物理内存范围非法、页表分配失败、VMA 越界或 COW 页无有效引用时应返回错误或
+  panic；不能留下错误页表项、泄漏物理页或破坏等待队列。
+```
+
+### 结果
+
+五个目标文件已恢复并能够编译；PMM/VMM/COW 路径支撑 `make grade` 的 Condition Variable 与 Philosopher Monitor 测试，完整评分达到 `100/100`；`sleep`、`sleepkill` 和 `hello` 也正常运行。
+
+---
+
+## P02：条件变量 `cond_wait()` / `cond_signal()`
+
+**负责人：**2411822-刘国全
+
+**使用工具与模型：**Codex（VS Code/终端 Agent），DeepSeek Flash（推理强度 high）
+
+**使用目的：**在已有管程和信号量框架上实现条件变量，使等待线程能够释放管程、进入睡眠并在被通知后重新获得管程。
+
+### Prompt
+
+```text
+[PROMPT]
+在 kern/sync/monitor.c 中实现 cond_wait(condvar_t *cvp) 和 cond_signal(condvar_t *cvp)，
+保留 monitor_init/monitor_free 及既有结构体字段。严格实现 Hoare 管程语义：
+cond_wait 增加 cvp->count，释放 owner->mutex（若 next_count>0 则交接 next），
+在 cvp->sem 上睡眠，醒来后减少 cvp->count；cond_signal 在 count==0 时不改变状态，
+在 count>0 时唤醒一个等待者并通过 next/next_count 完成所有权交接。
+不能忙等待，不能修改 sem.c/wait.c 的原有同步语义，不能改动 tools/ 评分文件。
+
+[RELY]
+- monitor_t：mutex、next、next_count、cv
+- condvar_t：sem、count、owner
+- sem_init、down、up、schedule、wakeup_proc
+- test_lab7.c 中 Condition Variable 的空信号、双 waiter 和 handoff 断言
+
+[GUARANTEE]
+- cond_signal 对空条件变量是 no-op
+- cond_signal 在有 waiter 时至多唤醒一个
+- cond_wait 释放管程后睡眠，返回时重新占有管程
+- 维护 cv->count 与 next_count 一致性
+- 不引入忙等待或丢失唤醒
+
+[SPECIFICATION]
+Pre-Condition:
+  调用者已经持有 owner->mutex；monitor_init 已初始化 mutex/next/cv；
+  cvp->owner 指向当前 monitor_t。
+
+Post-Condition:
+  cond_wait：cv->count++ 后释放管程，down(cv->sem)，返回后 cv->count--；
+  cond_signal：count==0 无状态变化，count>0 时唤醒一个 waiter，
+  通过 next/next_count 完成 Hoare 交接。
+
+Failure:
+  未持有管程不能调用；不能对空条件变量阻塞；不能让发送者/接收者永久阻塞；
+  不能让 next_count 与 next 的等待队列状态不一致。
+```
+
+### 结果
+
+`monitor.c` 已实现条件变量；`[Test 1] Condition Variable: PASS (50/50)`、`[Test 2] Philosopher Monitor: PASS (50/50)`，`make grade` 为 `100/100`。后续王乐妍在 `monitor.c`/`sem.c` 加入 Challenge 1 观测 hook，但未改变 `cond_wait/cond_signal` 的核心语义。
+
+---
+
+## P03：管程版哲学家就餐
+
+**负责人：**2411350-刘爽
+
+**使用工具与模型：**豆包（Doubao）桌面版，云端大模型，长上下文用于代码审阅和迁移比对
+
+**使用目的：**使用条件变量和管程实现哲学家就餐，验证相邻哲学家不会同时进餐，且等待线程能在条件满足后被唤醒。
+
+### Prompt
+
+```text
+[PROMPT]
+在 kern/sync/check_sync.c 的 lab7 function2 位置实现
+phi_test_condvar、phi_take_forks_condvar、phi_put_forks_condvar 三个函数，
+保留信号量版哲学家和全局 state_condvar、mt、mtp。哲学家只有自己处于 HUNGRY
+且左右邻居都不为 EATING 时才进入 EATING；无法进餐时必须调用 cond_wait 进入
+条件变量等待，不能忙等待；phi_put 将自身置为 THINKING 后重新检查左右邻居，
+并通过 cond_signal 推动可进餐的等待者。函数签名和静态定义必须与注入测试匹配。
+
+[RELY]
+- N=5、LEFT(i)、RIGHT(i)、THINKING/HUNGRY/EATING
+- state_condvar[]、monitor_t mt、monitor_t *mtp
+- cond_wait、cond_signal、mtp->mutex、mtp->cv[i]
+- test_lab7.c 对 phi_test/phi_take/phi_put 的断言
+
+[GUARANTEE]
+- 任意时刻相邻两个哲学家不能同时处于 EATING
+- HUNGRY 但条件不满足时进入 cond_wait，不忙等待
+- phi_put 检查左右邻居并发出条件变量通知
+- 不修改信号量版哲学家和 tools/ 下的评分文件
+
+[SPECIFICATION]
+Pre-Condition:
+  monitor_init(&mt, N) 已完成；state_condvar 全部初始化为 THINKING；
+  cond_wait/cond_signal 可用；测试注入在 check_sync 入口运行。
+
+Post-Condition:
+  phi_test 只在自身 HUNGRY 且左右邻居非 EATING 时将自身置为 EATING 并通知；
+  phi_take 进入管程、设为 HUNGRY、条件不满足则等待，条件满足后返回 EATING；
+  phi_put 设为 THINKING 并重新测试左右邻居；
+  [Test 2] Philosopher Monitor: PASS (50/50)。
+
+Failure:
+  出现相邻 EATING、线程永久等待、忙等待、重复信号或线程无法回收均失败；
+  不能修改评分脚本来绕过 Test 2。
+```
+
+### 结果
+
+`check_sync.c` 实现完成；`[Test 2] Philosopher Monitor: PASS (50/50)`；`make grade` 的 Condition Variable 和 Philosopher Monitor 均为 PASS，总分 `100/100`。
+
+---
+
+## P04：进程、系统调用与 `switch.S` 前序依赖恢复
+
+**负责人：**2411350-刘爽
+
+**使用工具与模型：**豆包（Doubao）桌面版，云端大模型，长上下文用于代码审阅和迁移比对
+
+**使用目的：**恢复 Lab4/Lab5/Lab6 的进程、系统调用和内核上下文切换代码，为 Lab7 的内核线程、睡眠、管程和哲学家测试提供运行基础。
+
+### Prompt
+
+```text
+[PROMPT]
+在 Lab7 骨架中恢复 Lab4/Lab5/Lab6 的进程生命周期、系统调用和 switch.S：
+恢复 alloc_proc、kernel_thread、do_fork、copy_mm、copy_thread、proc_init、
+init_main、user_main、kernel_execve、do_execve、load_icode、do_wait、do_exit、
+do_yield、do_kill、cpu_idle、proc_run、lab6_set_priority 以及 do_sleep；
+恢复 syscall.c 的系统调用表和 sys_* 分发；恢复 switch_to 保存/恢复
+ra/sp/s0~s11。保留 Lab7 的 timer、check_sync 和 init_main 启动调用点，
+不修改 sem/monitor 的接口，不修改 tools/ 评分和测试文件。
+
+[RELY]
+- struct proc_struct、struct context、struct trapframe
+- kernel_thread、do_fork、do_sleep、schedule、proc_run、switch_to
+- syscall.c 的 syscalls[] 与 sys_gettime/sys_sleep 等接口
+- Lab7 的 timer_list、wakeup_proc 和 check_sync 调用
+
+[GUARANTEE]
+- 进程生命周期、fork/exec/wait/exit/yield/kill 和 do_sleep 可运行
+- switch_to 完成内核上下文切换
+- syscall 表支持 Lab7 测试需要的系统调用
+- init_main 能进入 check_sync/哲学家和普通用户程序
+
+[SPECIFICATION]
+Pre-Condition:
+  sched_init、proc_init、pmm/vmm 和 trap 依赖可用；current 和 idleproc 有效。
+
+Post-Condition:
+  alloc_proc 初始化完整 PCB 和调度字段；do_fork 正确复制/共享地址空间；
+  do_sleep 能挂入 timer 并由时钟中断唤醒；
+  switch_to 保存/恢复 callee-saved 寄存器；
+  make grade、sleep、sleepkill、hello 均能运行。
+
+Failure:
+  fork/wait/exit 回滚不完整、文件/页表状态不一致、do_sleep 无法唤醒或
+  switch_to 破坏栈指针均视为失败；不得通过修改评分脚本规避错误。
+```
+
+### 结果
+
+`proc.c`、`proc.h`、`switch.S`、`syscall.c` 已恢复并合入；`make grade` 为 `100/100`；`sleep` 输出 `sleep pass.`，`sleepkill` 输出 `sleepkill pass.`，`hello` 输出 `hello pass.`。
 
 ---
 
@@ -97,6 +313,67 @@ Failure:
 
 ---
 
+## P06：Lab7 集成构建、评分和报告合并
+
+**负责人：**2413423-王乐妍 / 2411822-刘国全
+
+**使用工具与模型：**Claude Code（DeepSeek Flash，high）与 Codex（DeepSeek Flash，high）交叉 review
+
+**使用目的：**把三成员的内存、进程、调度/Trap、条件变量和哲学家实现整合成可运行的 Lab7 内核，并完成评分、睡眠回归、Challenge 自测和报告合并。
+
+### Prompt
+
+```text
+[PROMPT]
+整合当前 lab7 分支的全部依赖与功能代码，确认：
+1. default_pmm/pmm/vmm 和 proc/syscall/switch 已恢复；
+2. sched/default_sched/trap/trapentry 可正常启动并进入用户态；
+3. monitor.c 的 cond_wait/cond_signal 与 check_sync.c 的哲学家函数匹配；
+4. init_main 在时钟/中断初始化之后调用 check_sync、deadlock_test、rcu_test；
+运行 make grade、make qemu、make build-sleep && make qemu、
+make build-sleepkill && make qemu，记录真实串口输出；不修改 tools/grade.sh、
+tools/inject.py 和 tools/test_lab7.c。完成后合并 report/report.md、
+report/prompt.md 和测试截图，检查所有 lab2~lab7 注释标记和学号。
+
+[RELY]
+- lab7 当前源码树及 Makefile/KSRCDIR 自动收集规则
+- monitor.c、check_sync.c、sem.c、wait.c、sched.c、proc.c
+- tools/grade.sh、tools/inject.py、tools/test_lab7.c（只读）
+- report/report.md、report/prompt.md
+
+[GUARANTEE]
+- make grade 100/100
+- sleep/sleepkill/hello 回归通过
+- Challenge 1 和 Challenge 2 自测输出稳定可复现
+- 不修改评分脚本和测试程序
+
+[SPECIFICATION]
+Pre-Condition:
+  三人的代码都已合入 lab7；内核可编译；init_main 的调用顺序满足
+  clock_init/intr_enable 已完成。
+
+Post-Condition:
+  [Test 1] Condition Variable: PASS (50/50)
+  [Test 2] Philosopher Monitor: PASS (50/50)
+  Total Score: 100/100
+  sleep pass. / sleepkill pass. / hello pass.
+  [Challenge1] PASS / [RCU] PASS
+  报告中各成员章节、Prompt 和截图均已合并。
+
+Failure:
+  任何一个测试失败都应定位到对应模块，而不是修改评分脚本；
+  不能伪造测试截图或把未运行的测试写成通过。
+```
+
+### 结果
+
+- `make grade`：`Total Score: 100/100`；
+- `sleep`、`sleepkill`、`hello` 均实际运行通过；
+- `[Challenge1] PASS` 和 `[RCU] PASS` 均在 QEMU 串口输出；
+- `report/report.md`、`report/prompt.md` 已合并，现有真实截图为 `grade.png`、`sleep.png`、`sleepkill.png`、`challenge1.png`；RCU 自测输出记录在报告 5.3 节。
+
+---
+
 ## P07：Challenge 1 死锁与重入探测机制
 
 **负责人：**2413423-王乐妍
@@ -171,4 +448,69 @@ Failure:
 
 ---
 
-（P01～P04、P08 等其他成员的 Prompt 由对应负责人在合并时补充。）
+## P08：Challenge 2 简化 RCU 机制
+
+**负责人：**2411822-刘国全
+
+**使用工具与模型：**Codex（VS Code/终端 Agent），DeepSeek Flash（推理强度 high）
+
+**使用目的：**在 ucore 单核环境中实现简化的 RCU：读侧计数、宽限期等待、延迟回调和指针发布辅助，并提供可复现自测。
+
+### Prompt
+
+```text
+[PROMPT]
+新建 kern/sync/rcu.h 和 rcu.c，实现：
+rcu_init、rcu_read_lock、rcu_read_unlock、synchronize_rcu、
+call_rcu(struct rcu_head *, rcu_callback_t)、rcu_barrier，
+以及 rcu_dereference/rcu_assign_pointer 辅助宏。
+采用单核简化模型：用 rcu_readers 统计活跃读者，在读写关键状态时用
+local_intr_save/restore 保护；读者退出并使计数归零时唤醒等待宽限期的写者；
+synchronize_rcu 必须在 readers>0 时睡眠并循环重查；call_rcu 只登记回调，
+rcu_barrier 在宽限期结束后执行回调。新增 rcu_test，验证无读者、
+活跃读者阻塞宽限期、延迟回收和指针辅助，并在 init_main 中与
+deadlock_test 一起调用。不要修改 tools/ 评分文件。
+
+[RELY]
+- struct semaphore_t、sem_init、down、up
+- local_intr_save/local_intr_restore、current、schedule
+- kernel_thread、do_sleep、do_wait、cprintf
+- init_main 现有 deadlock_init/check_sync/deadlock_test 调用位置
+- 单核 ucore 无 per-CPU 运行环境
+
+[GUARANTEE]
+- rcu_read_lock/unlock 配对维护 rcu_readers
+- synchronize_rcu 不在活跃读者存在时返回
+- call_rcu 不提前释放对象；rcu_barrier 在宽限期后执行回调
+- 回调链表的插入/摘除受中断保护
+- 自测输出 [RCU] PASS，不破坏 make grade
+
+[SPECIFICATION]
+Pre-Condition:
+  rcu_init 已初始化 rcu_gp_sem 和全局状态；读者/写者线程可被调度；
+  call_rcu 的 head 在回调执行前有效。
+
+Post-Condition:
+  无读者时 synchronize_rcu 立即返回；
+  有读者时写者睡眠，读者 unlock 后写者才返回；
+  call_rcu 回调在 rcu_barrier 的宽限期结束后执行；
+  rcu_test 输出 no-reader grace period、reader blocks grace period、
+  deferred reclamation 和 [RCU] PASS。
+
+Failure:
+  读者永久持有读锁、读者/写者计数竞争、回调提前执行或唤醒丢失均视为失败；
+  不能在读侧临界区内递归调用 synchronize_rcu 导致自等待。
+```
+
+### 结果
+
+已在 `kern/sync/rcu.c`、`rcu.h` 中实现接口并将 `rcu_init()`、`rcu_test()` 接入 `init_main()`。QEMU 实际输出：
+
+```text
+[RCU] no-reader grace period: PASS
+[RCU] reader blocks grace period: PASS
+[RCU] deferred reclamation: PASS
+[RCU] PASS
+```
+
+后续 `hello pass.`，并且 `make grade` 仍为 `100/100`。该实现为单核简化 RCU，不包含真实 Linux RCU 的 per-CPU 队列、异步回收和 stall detection。

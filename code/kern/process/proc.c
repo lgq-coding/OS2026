@@ -536,10 +536,14 @@ init_main(void *arg)
     extern void check_sync(void);
     extern void deadlock_init(void);
     extern void deadlock_test(void);
+    extern void rcu_init(void);
+    extern void rcu_test(void);
     deadlock_init();
+    rcu_init();
     check_sync();
-    // Challenge 1 自测：在注入的 Lab7 测试与正常同步流程之后运行一次
+    // Challenge 1/2 自测：在注入的 Lab7 测试与正常同步流程之后运行一次
     deadlock_test();
+    rcu_test();
 
     // initproc 自己也是内核线程（mm == NULL），它先派生一个跑 user_main 的内核线程，
     // user_main 再通过 kernel_execve 把自己“变成”用户进程
