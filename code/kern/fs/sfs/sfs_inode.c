@@ -540,7 +540,124 @@ sfs_close(struct inode *node) {
     return vop_fsync(node);
 }
 
-//lab8 function2 YOUR CODE
+//lab8 function2 2411822
+static int
+sfs_io_nolock(struct sfs_fs *sfs, struct sfs_inode *sin, void *buf,
+              off_t offset, size_t *alenp, bool write) {
+    struct sfs_disk_inode *din = sin->din;
+    assert(din->type != SFS_TYPE_DIR);
+
+    size_t req = *alenp;
+    *alenp = 0;
+    if (offset < 0 || offset >= (off_t)SFS_MAX_FILE_SIZE) {
+        return -E_INVAL;
+    }
+    if (req == 0) {
+        return 0;
+    }
+
+    // A request crossing the SFS size limit is truncated to the valid range.
+    size_t max_len = (size_t)((off_t)SFS_MAX_FILE_SIZE - offset);
+    if (req > max_len) {
+        req = max_len;
+    }
+    if (req == 0) {
+        return 0;
+    }
+
+    // Reads stop at EOF; writes are allowed to extend the file.
+    if (!write) {
+        if (offset >= (off_t)din->size) {
+            return 0;
+        }
+        size_t readable = (size_t)((off_t)din->size - offset);
+        if (req > readable) {
+            req = readable;
+        }
+        if (req == 0) {
+            return 0;
+        }
+    }
+
+    int (*sfs_buf_op)(struct sfs_fs *, void *, size_t, uint32_t, off_t);
+    int (*sfs_block_op)(struct sfs_fs *, void *, uint32_t, uint32_t);
+    if (write) {
+        sfs_buf_op = sfs_wbuf;
+        sfs_block_op = sfs_wblock;
+    }
+    else {
+        sfs_buf_op = sfs_rbuf;
+        sfs_block_op = sfs_rblock;
+    }
+
+    int ret = 0;
+    size_t done = 0;
+    uint32_t ino;
+    off_t endpos = offset + (off_t)req;
+    uint32_t blkno = (uint32_t)(offset / SFS_BLKSIZE);
+    uint32_t blkoff = (uint32_t)(offset % SFS_BLKSIZE);
+    uint32_t nblks = (uint32_t)(endpos / SFS_BLKSIZE) - blkno;
+    uint32_t endoff = (uint32_t)(endpos % SFS_BLKSIZE);
+
+    // Entire operation stays inside one block.
+    if (nblks == 0) {
+        if ((ret = sfs_bmap_load_nolock(sfs, sin, blkno, &ino)) != 0) {
+            goto out;
+        }
+        if ((ret = sfs_buf_op(sfs, (char *)buf, req, ino, blkoff)) != 0) {
+            goto out;
+        }
+        done = req;
+        goto out;
+    }
+
+    // Leading non-aligned part of the first block.
+    if (blkoff != 0) {
+        size_t size = SFS_BLKSIZE - blkoff;
+        if ((ret = sfs_bmap_load_nolock(sfs, sin, blkno, &ino)) != 0) {
+            goto out;
+        }
+        if ((ret = sfs_buf_op(sfs, (char *)buf + done, size, ino, blkoff)) != 0) {
+            goto out;
+        }
+        done += size;
+        blkno ++;
+        nblks --;
+    }
+
+    // Complete logical blocks. Each logical block is mapped independently,
+    // because physically adjacent logical blocks need not be contiguous on disk.
+    while (nblks != 0) {
+        if ((ret = sfs_bmap_load_nolock(sfs, sin, blkno, &ino)) != 0) {
+            goto out;
+        }
+        if ((ret = sfs_block_op(sfs, (char *)buf + done, ino, 1)) != 0) {
+            goto out;
+        }
+        done += SFS_BLKSIZE;
+        blkno ++;
+        nblks --;
+    }
+
+    // Trailing non-aligned part of the last block.
+    if (endoff != 0) {
+        if ((ret = sfs_bmap_load_nolock(sfs, sin, blkno, &ino)) != 0) {
+            goto out;
+        }
+        if ((ret = sfs_buf_op(sfs, (char *)buf + done, endoff, ino, 0)) != 0) {
+            goto out;
+        }
+        done += endoff;
+    }
+
+out:
+    *alenp = done;
+    if (write && done != 0 && offset + (off_t)done > (off_t)din->size) {
+        din->size = (uint32_t)(offset + done);
+        sin->dirty = 1;
+    }
+    return ret;
+}
 
 /*
  * sfs_io - Rd/Wr file. the wrapper of sfs_io_nolock
