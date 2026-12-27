@@ -749,7 +749,7 @@ sbi_trap_error: hart0: trap handler failed (error -2)
 
 ### 5.3 测试截图
 
-本节使用 4 张真实 QEMU 串口终端截图，均已保存至 `report/images/`。为突出结论，截图保留各测试的关键结果行，不重复粘贴完整编译日志：
+本节使用 7 张真实 QEMU 串口终端截图，均已保存至 `report/images/`。为突出结论，截图保留各测试的关键结果行，不重复粘贴完整编译日志：
 
 | 截图文件 | 对应命令 | 关键输出内容 |
 |----------|----------|--------------|
@@ -757,6 +757,9 @@ sbi_trap_error: hart0: trap handler failed (error -2)
 | `images/sleep.png` | `make build-sleep` 后 `make qemu` | `sleep 1`～`sleep 10 x 100 slices.`、`use 10000 msecs.`、`sleep pass.` |
 | `images/sleepkill.png` | `make build-sleepkill` 后 `make qemu` | 管程版哲学家正常退出后执行 `sleepkill`，输出 `sleepkill pass.` |
 | `images/challenge1.png` | 正常构建启动（`init_main` 自动执行自测） | `normal case: PASS`、cycle/reentry/multi-enter 诊断详情与三条 `DETECTED`、`[Challenge1] PASS`，以及后续 `hello pass.` |
+| `images/condvar.png` | 临时注入 `tools/test_lab7.c` 后运行 QEMU（不修改仓库） | `[Test 1] Condition Variable: PASS (50/50)` |
+| `images/philosopher.png` | 临时注入 `tools/test_lab7.c` 后运行 QEMU（不修改仓库） | 哲学家运行与退出日志、`[Test 2] Philosopher Monitor: PASS (50/50)` |
+| `images/rcu.png` | `make build-hello` 后 `make qemu`（调试版 QEMU） | `[RCU] no-reader grace period: PASS`、`[RCU] reader blocks grace period: PASS`、`[RCU] deferred reclamation: PASS`、`[RCU] PASS`、`hello pass.` |
 
 #### `make grade` 评分结果
 
@@ -776,9 +779,17 @@ sbi_trap_error: hart0: trap handler failed (error -2)
 
 ![Challenge 1 自测全部通过](images/challenge1.png)
 
+#### Condition Variable 与 Philosopher Monitor 分项测试
+
+![Condition Variable 测试通过](images/condvar.png)
+
+![Philosopher Monitor 测试通过](images/philosopher.png)
+
 #### Challenge 2 RCU 自测输出
 
-Challenge 2 的 RCU 自测实际 QEMU 串口输出如下：
+![Challenge 2 RCU 自测通过](images/rcu.png)
+
+实际 QEMU 串口输出为：
 
 ```text
 [RCU] no-reader grace period: PASS
@@ -883,4 +894,4 @@ Prompt 不能替代集成验证的地方也很明显。P05 只负责五个调度
 - [x] `sleep`、`sleepkill`、`hello` 回归通过
 - [x] `report/report.md` 的 3.1/3.2、4.1～4.6、5、6 和 7 已合并
 - [x] `report/prompt.md` 的 P01～P08 已汇总
-- [x] 现有真实截图（`grade.png`、`sleep.png`、`sleepkill.png`、`challenge1.png`）已放入 `report/images/` 并在报告中引用；RCU 自测实际输出记录在 5.3 节
+- [x] 7 张真实截图（`grade.png`、`sleep.png`、`sleepkill.png`、`challenge1.png`、`condvar.png`、`philosopher.png`、`rcu.png`）已放入 `report/images/` 并在报告中引用

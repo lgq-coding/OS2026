@@ -370,7 +370,7 @@ Failure:
 - `make grade`：`Total Score: 100/100`；
 - `sleep`、`sleepkill`、`hello` 均实际运行通过；
 - `[Challenge1] PASS` 和 `[RCU] PASS` 均在 QEMU 串口输出；
-- `report/report.md`、`report/prompt.md` 已合并，现有真实截图为 `grade.png`、`sleep.png`、`sleepkill.png`、`challenge1.png`；RCU 自测输出记录在报告 5.3 节。
+- `report/report.md`、`report/prompt.md` 已合并，7 张真实截图（`grade.png`、`sleep.png`、`sleepkill.png`、`challenge1.png`、`condvar.png`、`philosopher.png`、`rcu.png`）已归档到 `report/images/` 并在报告 5.3 节引用。
 
 ---
 
