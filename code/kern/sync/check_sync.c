@@ -3,6 +3,7 @@
 #include <sem.h>
 #include <monitor.h>
 #include <assert.h>
+#include <deadlock.h>
 
 #define N 5 /* 哲学家数目 */
 #define LEFT (i-1+N)%N /* i的左邻号码 */
@@ -153,6 +154,7 @@ phi_test_condvar(int i) {
 static void
 phi_take_forks_condvar(int i) {
     down(&(mtp->mutex));                 // 进入管程
+    deadlock_on_monitor_enter(current, mtp);
 
     state_condvar[i] = HUNGRY;
     phi_test_condvar(i);
@@ -162,19 +164,32 @@ phi_take_forks_condvar(int i) {
         cond_wait(&(mtp->cv[i]));
     }
 
-    up(&(mtp->mutex));                   // 离开管程
+    // Hoare 管程离开协议：若有 signal 发送者正阻塞在 next 上等待交接，须优先唤醒 next，
+    // 不能直接 up(mutex) 把锁放给新进入者（否则 signal 发送者永久睡在 next 上，导致测试卡死）。
+    deadlock_on_monitor_exit(current, mtp);
+    if (mtp->next_count > 0) {
+        up(&(mtp->next));
+    } else {
+        up(&(mtp->mutex));
+    }
 }
 
 static void
 phi_put_forks_condvar(int i) {
     down(&(mtp->mutex));                 // 进入管程
+    deadlock_on_monitor_enter(current, mtp);
 
     state_condvar[i] = THINKING;
     // 叉子放回后，依次尝试唤醒左、右邻居；phi_test_condvar 内部负责 signal。
     phi_test_condvar(LEFT);
     phi_test_condvar(RIGHT);
 
-    up(&(mtp->mutex));                   // 离开管程
+    deadlock_on_monitor_exit(current, mtp);
+    if (mtp->next_count > 0) {           // 离开管程（同上，按 next_count 交接）
+        up(&(mtp->next));
+    } else {
+        up(&(mtp->mutex));
+    }
 }
 
 

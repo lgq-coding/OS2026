@@ -531,6 +531,16 @@ init_main(void *arg)
     cprintf("To U: \"%s\".\n", (const char *)arg);
     cprintf("To U: \"en.., Bye, Bye. :)\"\n");
 
+    // Lab7: 此时 clock_init() 与 intr_enable() 已完成，先运行同步互斥检查（make grade 注入测试入口），
+    // 待哲学家线程全部运行并回收后再启动普通用户程序
+    extern void check_sync(void);
+    extern void deadlock_init(void);
+    extern void deadlock_test(void);
+    deadlock_init();
+    check_sync();
+    // Challenge 1 自测：在注入的 Lab7 测试与正常同步流程之后运行一次
+    deadlock_test();
+
     // initproc 自己也是内核线程（mm == NULL），它先派生一个跑 user_main 的内核线程，
     // user_main 再通过 kernel_execve 把自己“变成”用户进程
     int pid = kernel_thread(user_main, NULL, 0);
@@ -1000,4 +1010,26 @@ void lab6_set_priority(uint32_t priority)
         current->lab6_priority = 1;
     else
         current->lab6_priority = priority;
+}
+
+// do_sleep - set current process state to sleep and add timer with "time"
+//          - then call scheduler. if process run again, delete timer first.
+int do_sleep(unsigned int time)
+{
+    if (time == 0)
+    {
+        return 0;
+    }
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    timer_t __timer, *timer = timer_init(&__timer, current, time);
+    current->state = PROC_SLEEPING;
+    current->wait_state = WT_TIMER;
+    add_timer(timer);
+    local_intr_restore(intr_flag);
+
+    schedule();
+
+    del_timer(timer);
+    return 0;
 }
