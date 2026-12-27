@@ -6,11 +6,13 @@
 #include <proc.h>
 #include <sync.h>
 #include <assert.h>
+#include <deadlock.h>
 
 void
 sem_init(semaphore_t *sem, int value) {
     sem->value = value;
     wait_queue_init(&(sem->wait_queue));
+    deadlock_on_sem_init(sem, value);
 }
 
 static __noinline void __up(semaphore_t *sem, uint32_t wait_state) {
@@ -18,6 +20,7 @@ static __noinline void __up(semaphore_t *sem, uint32_t wait_state) {
     local_intr_save(intr_flag);
     {
         wait_t *wait;
+        deadlock_on_sem_up(current, sem);
         if ((wait = wait_queue_first(&(sem->wait_queue))) == NULL) {
             sem->value ++;
         }
@@ -32,6 +35,7 @@ static __noinline void __up(semaphore_t *sem, uint32_t wait_state) {
 static __noinline uint32_t __down(semaphore_t *sem, uint32_t wait_state) {
     bool intr_flag;
     local_intr_save(intr_flag);
+    deadlock_on_sem_down(current, sem);
     if (sem->value > 0) {
         sem->value --;
         local_intr_restore(intr_flag);

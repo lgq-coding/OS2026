@@ -2,6 +2,8 @@
 #include <monitor.h>
 #include <kmalloc.h>
 #include <assert.h>
+#include <proc.h>
+#include <deadlock.h>
 
 
 // Initialize monitor.
@@ -39,7 +41,10 @@ cond_signal(condvar_t *cvp) {
         up(&(cvp->sem));
         down(&(mtp->next));
         mtp->next_count--;
+        // 信号发送者从 next 上被唤醒，重新取得管程占用权
+        deadlock_on_monitor_reenter(current, mtp);
     }
+    deadlock_check_and_report();
 }
 
 // Atomically leave the monitor, wait on the condition variable, and re-enter
@@ -48,6 +53,8 @@ void
 cond_wait(condvar_t *cvp) {
     monitor_t *mtp = cvp->owner;
     cvp->count++;
+    // 进入条件变量睡眠前先让出管程逻辑占用，避免其他线程进入时被误判为多进程同进
+    deadlock_on_monitor_exit(current, mtp);
     if (mtp->next_count > 0) {
         up(&(mtp->next));
     } else {
@@ -55,4 +62,7 @@ cond_wait(condvar_t *cvp) {
     }
     down(&(cvp->sem));
     cvp->count--;
+    // 被唤醒并回到 cond_wait 后已重新获得管程占用权（不经 mutex 加锁竞争）
+    deadlock_on_monitor_reenter(current, mtp);
+    deadlock_check_and_report();
 }
