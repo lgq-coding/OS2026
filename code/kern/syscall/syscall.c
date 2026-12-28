@@ -6,9 +6,35 @@
 #include <pmm.h>
 #include <assert.h>
 #include <clock.h>
+#include <vmm.h>
+#include <error.h>
 #include <sysfile.h>
 
 // LAB5:填写你在lab5中实现的代码
+
+/* 2411350: lab9 进程类系统调用恢复；mmap/munmap 与文件系统调用保留框架实现 */
+static int sys_exit(uint64_t arg[]);
+static int sys_fork(uint64_t arg[]);
+static int sys_wait(uint64_t arg[]);
+static int sys_exec(uint64_t arg[]);
+static int sys_yield(uint64_t arg[]);
+static int sys_kill(uint64_t arg[]);
+static int sys_getpid(uint64_t arg[]);
+static int sys_putc(uint64_t arg[]);
+static int sys_pgdir(uint64_t arg[]);
+
+static int sys_exit(uint64_t arg[]) { do_exit((int)arg[0]); panic("sys_exit returned"); }
+static int sys_fork(uint64_t arg[]) { (void)arg; return do_fork(0, current->tf->gpr.sp, current->tf); }
+static int sys_wait(uint64_t arg[]) { return do_wait((int)arg[0], (int *)arg[1]); }
+static int sys_exec(uint64_t arg[]) {
+    return do_execve((const char *)arg[0], (int)arg[1], (const char **)arg[2]);
+}
+static int sys_yield(uint64_t arg[]) { (void)arg; return do_yield(); }
+static int sys_kill(uint64_t arg[]) { return do_kill((int)arg[0]); }
+static int sys_getpid(uint64_t arg[]) { (void)arg; return current->pid; }
+static int sys_putc(uint64_t arg[]) { cputchar((int)arg[0]); return 0; }
+static int sys_pgdir(uint64_t arg[]) { print_pgdir(); return 0; }
+
 
 static int sys_gettime(uint64_t arg[]){
     return (int)ticks*10;
@@ -143,3 +169,23 @@ static int (*syscalls[])(uint64_t arg[]) = {
 
 #define NUM_SYSCALLS        ((sizeof(syscalls)) / (sizeof(syscalls[0])))
 
+
+/* 2411350: RISC-V 用户库将系统调用号放在 a0，参数放在 a1~a5 */
+void
+syscall(void)
+{
+    struct trapframe *tf = current->tf;
+    uint64_t num = tf->gpr.a0;
+    if (num < NUM_SYSCALLS && syscalls[num] != NULL)
+    {
+        uint64_t arg[5] = {
+            tf->gpr.a1, tf->gpr.a2, tf->gpr.a3,
+            tf->gpr.a4, tf->gpr.a5
+        };
+        tf->gpr.a0 = (uint64_t)syscalls[num](arg);
+    }
+    else
+    {
+        tf->gpr.a0 = (uint64_t)-E_INVAL;
+    }
+}
