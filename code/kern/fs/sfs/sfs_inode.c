@@ -540,7 +540,106 @@ sfs_close(struct inode *node) {
     return vop_fsync(node);
 }
 
-//lab8 请补充你在lab8中的代码
+//lab8 function-sfs-io 2411350
+/*
+ * sfs_io_nolock - 在已持有 sin 信号量时完成一次文件块读写。
+ *
+ * 按 SFS_BLKSIZE 处理非对齐起止地址：读操作不超过 din->size；
+ * 写操作顺序扩展文件，越过当前逻辑块时由 sfs_bmap_load_nolock() 分配。
+ * 每次只对一个块内的连续区间调用 sfs_rbuf/sfs_wbuf，避免假设磁盘块连续。
+ */
+static int
+sfs_io_nolock(struct sfs_fs *sfs, struct sfs_inode *sin, void *buf,
+              off_t offset, size_t *alenp, bool write)
+{
+    struct sfs_disk_inode *din = sin->din;
+    size_t req_len = *alenp;
+    size_t transferred = 0;
+    int ret = 0;
+
+    if (offset < 0)
+    {
+        return -E_INVAL;
+    }
+    if (req_len == 0)
+    {
+        *alenp = 0;
+        return 0;
+    }
+    if (write)
+    {
+        if ((uint64_t)offset + req_len > SFS_MAX_FILE_SIZE)
+        {
+            return -E_INVAL;
+        }
+    }
+    else
+    {
+        if ((uint64_t)offset >= din->size)
+        {
+            *alenp = 0;
+            return 0;
+        }
+        if ((uint64_t)offset + req_len > din->size)
+        {
+            req_len = (size_t)(din->size - offset);
+        }
+    }
+
+    uint8_t *data = (uint8_t *)buf;
+    while (transferred < req_len)
+    {
+        uint32_t logical_block = (uint32_t)(offset / SFS_BLKSIZE);
+        off_t block_offset = offset % SFS_BLKSIZE;
+        size_t chunk = SFS_BLKSIZE - (size_t)block_offset;
+        uint32_t disk_block = 0;
+
+        if (chunk > req_len - transferred)
+        {
+            chunk = req_len - transferred;
+        }
+
+        if ((ret = sfs_bmap_load_nolock(sfs, sin, logical_block,
+                                        &disk_block)) != 0)
+        {
+            break;
+        }
+
+        if (write)
+        {
+            if ((ret = sfs_wbuf(sfs, data + transferred, chunk,
+                                disk_block, block_offset)) != 0)
+            {
+                break;
+            }
+            uint64_t end = (uint64_t)offset + chunk;
+            if (end > din->size)
+            {
+                din->size = (uint32_t)end;
+            }
+            sin->dirty = 1;
+        }
+        else
+        {
+            if (disk_block == 0)
+            {
+                memset(data + transferred, 0, chunk);
+            }
+            else if ((ret = sfs_rbuf(sfs, data + transferred, chunk,
+                                     disk_block, block_offset)) != 0)
+            {
+                break;
+            }
+        }
+
+        transferred += chunk;
+        offset += (off_t)chunk;
+    }
+
+    *alenp = transferred;
+    return ret;
+}
+
 
 /*
  * sfs_io - Rd/Wr file. the wrapper of sfs_io_nolock
